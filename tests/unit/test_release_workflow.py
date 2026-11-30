@@ -26,7 +26,11 @@ bash, hashes exactly one wheel; the attest and release jobs each run ``sha256sum
 downloaded wheel before they use it; the attested subject is the wheel. A release tag has three
 parts, ``v<major>.<minor>.<patch>-reference`` (#327): the tag step refuses a two-part tag such as
 ``v1.1-reference`` and the version step no longer pads one. The checked-in ``pyproject.toml``
-version passes both steps under its own three-part tag (#294). The release
+version passes both steps under its own three-part tag (#294); a checked-in release candidate
+(``1.0.2rc1``) builds instead under its rehearsal tag (``v1.0.2-rc1-reference``), which passes the
+tag step outside the public repository, is refused in it, and passes the version step, which
+does not compare a rehearsal's version. Any other pre-release (``a<n>``, ``b<n>``, ``.dev<n>``) has
+no tag form and is a problem. The pre-release rule is ``tests/unit/test_release_docs.py``'s. The release
 notes stay true once the release is published (#309): they name the commit, the wheel and its
 SHA-256, point at SECURITY.md and end with a ``Known issues:`` line, with no draft-only wording
 and no link to the development repository. No network;
@@ -48,6 +52,7 @@ from typing import Any
 import pytest
 
 from ssc_guardian.yaml_subset import parse, to_python
+from tests.unit.test_release_docs import is_prerelease, rehearsal_tag
 
 # doc_content: the notes checks name SECURITY.md, so a docs-only commit reruns this module (#181).
 pytestmark = [pytest.mark.unit, pytest.mark.doc_content]
@@ -1147,24 +1152,77 @@ def _checked_in_version(pyproject: Path) -> str:
     return version
 
 
-def test_checked_in_version_matches_the_release_tag(release: Workflow, tmp_path: Path) -> None:
-    """The checked-in version, written as its three-part release tag, passes the workflow's tag
-    step, so a `.dev0` or two-part version fails here; the version step then runs on that tag, which
-    only shows the step accepts it, since the tag is built from the version (#294, #327)."""
-    version = _checked_in_version(PYPROJECT)
+def version_tag_problems(release: Workflow, tmp_path: Path, version: str) -> list[str]:
+    """What goes wrong when ``version`` is built under the tag it is built for.
+
+    A release builds under ``v<version>-reference``, which must pass the tag step in the public
+    repository. A release candidate builds under its rehearsal tag (``rehearsal_tag``), which must
+    pass the tag step in another repository and be refused in the public one. Either way the
+    version step must then accept the wheel; for a rehearsal it skips the comparison, so its exit
+    0 shows only that the step accepts the tag. Any other pre-release has no tag form."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    runs: tuple[tuple[str, bool], ...]
+    if is_prerelease(version):
+        tag = rehearsal_tag(version)
+        if tag is None:
+            return [f"pre-release {version} has no tag form: only <major>.<minor>.<patch>rc<n> builds as a rehearsal"]
+        runs = ((OTHER_REPOSITORY, True), (PUBLIC_REPOSITORY, False))
+    else:
+        tag = f"v{version}-reference"
+        runs = ((PUBLIC_REPOSITORY, True),)
+    problems: list[str] = []
+    for repository, passes in runs:
+        result = _run_step(
+            _step_script(release, "Check the release tag"),
+            tmp_path,
+            tmp_path,
+            {"RELEASE_TAG": tag, "GITHUB_REPOSITORY": repository},
+        )
+        if (result.returncode == 0) is not passes or (not passes and "Refusing" not in result.stderr):
+            verdict = "refused" if passes else "did not refuse"
+            problems.append(f"version {version}: the tag step {verdict} {tag} in {repository}: {result.stderr}")
     dist = tmp_path / "dist"
-    dist.mkdir()
+    dist.mkdir(exist_ok=True)
     (dist / f"ssc_guardian-{version}-py3-none-any.whl").write_bytes(b"")
-    tag = f"v{version}-reference"
-    result = _run_step(
-        _step_script(release, "Check the release tag"),
-        tmp_path,
-        tmp_path,
-        {"RELEASE_TAG": tag, "GITHUB_REPOSITORY": PUBLIC_REPOSITORY},
-    )
-    assert result.returncode == 0, f"pyproject.toml version {version}: {result.stdout}{result.stderr}"
     result = _run_step(_step_script(release, VERSION_STEP), tmp_path, dist, {"RELEASE_TAG": tag})
-    assert result.returncode == 0, f"pyproject.toml version {version}: {result.stdout}{result.stderr}"
+    if result.returncode != 0:
+        problems.append(f"version {version}: the version step refused {tag}: {result.stdout}{result.stderr}")
+    return problems
+
+
+def test_checked_in_version_matches_the_release_tag(release: Workflow, tmp_path: Path) -> None:
+    """The checked-in version passes the workflow's steps under the tag it builds under: a
+    release under its three-part release tag, so a two-part version fails here; a release
+    candidate under its rehearsal tag, only outside the public repository; any other pre-release,
+    such as `.dev0`, has no tag form and fails here (#294, #327)."""
+    assert version_tag_problems(release, tmp_path, _checked_in_version(PYPROJECT)) == []
+
+
+def test_prerelease_rehearsal_tag_passes_only_in_this_repository(release: Workflow, tmp_path: Path) -> None:
+    """Edge case: a planted ``1.0.2rc1`` builds under ``v1.0.2-rc1-reference``, which passes the tag
+    step in another repository and is refused in the public one; the release 1.0.2 passes under
+    its release tag; an alpha, beta or dev version has no tag form."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "ssc-guardian"\nversion = "1.0.2rc1"\n', encoding="utf-8")
+    version = _checked_in_version(pyproject)
+    assert rehearsal_tag(version) == "v1.0.2-rc1-reference"
+    assert version_tag_problems(release, tmp_path / "rc", version) == []
+    assert version_tag_problems(release, tmp_path / "release", "1.0.2") == []
+    for other in ("1.0.2a1", "1.0.2b1", "1.0.2.dev0"):
+        assert version_tag_problems(release, tmp_path / other, other) == [
+            f"pre-release {other} has no tag form: only <major>.<minor>.<patch>rc<n> builds as a rehearsal"
+        ]
+    # Error path: a tag step that let a rehearsal through in the public repository is reported.
+    leaky = _planted(
+        tmp_path,
+        '&& "$GITHUB_REPOSITORY" == "thomascburns/ssc-guardian" ]]',
+        '&& "$GITHUB_REPOSITORY" == "nobody/nothing" ]]',
+    )
+    problems = version_tag_problems(leaky, tmp_path / "leaky", version)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        f"version 1.0.2rc1: the tag step did not refuse v1.0.2-rc1-reference in {PUBLIC_REPOSITORY}"
+    )
 
 
 @pytest.mark.parametrize(

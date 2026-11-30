@@ -62,13 +62,13 @@ CONTRACTS = REPO / "docs" / "contracts.md"
 README = REPO / "README.md"
 
 # docs/contracts.md's section headings when #326 began. Source docstrings cite these numbers, so
-# they never change (the record is frozen).
+# they never change (the record is frozen); §5 names the current JSON format, 1.1 since #392.
 CONTRACTS_HEADINGS = [
     "## 1. What the checkpoint covers, and what this record does not yet hold",
     "## 2. Commands (plan §2.1)",
     "## 3. Exit codes (plan §2.2)",
     "## 4. Result model (fixed templates)",
-    "## 5. JSON format version 1.0",
+    "## 5. JSON format version 1.1",
     "## 6. Field grammars (plan §3.2, R1-K7)",
     "## 7. Plug-in protocol (plan §2.3)",
     "## 8. npm paper test (2026-11-02)",
@@ -254,6 +254,18 @@ def exit_code_problems(text: str) -> list[str]:
             expected = render._EXIT_TEXT[ExitCode(int(row[0]))]
             if spans(row[2]) != [expected]:
                 problems.append(f"exit {row[0]}: the footer is {expected!r}, the table says {row[2]!r}")
+    return problems
+
+
+def awaiting_footer_problems(text: str) -> list[str]:
+    """The Exit codes section names, outside its table, the footer ``render`` gives a result whose
+    only in-scope skips are ``awaiting-confirmation`` (#392), and the skip reason by name."""
+    section = _section(text, "Exit codes")
+    prose = "\n".join(line for line in section.splitlines() if not line.lstrip().startswith("|"))
+    expected = render.AWAITING_CONFIRMATION_TEXT
+    problems = [] if expected in spans(" ".join(prose.split())) else [f"the footer {expected!r} is not named"]
+    if f"`{SkipReason.AWAITING_CONFIRMATION.value}`" not in prose:
+        problems.append("the awaiting-confirmation skip is not named")
     return problems
 
 
@@ -557,6 +569,16 @@ def test_reference_exit_codes_match_the_code() -> None:
     changed = text.replace("`exit 1: at least one violation.`", "`exit 1: a violation.`")
     assert changed != text
     assert len(exit_code_problems(changed)) == 1
+    # #392: the footer of a result awaiting confirmation is in the prose under the table, as
+    # render gives it; a changed one, or one moved into the table as a second row, fails.
+    assert awaiting_footer_problems(text) == []
+    footer = f"`{render.AWAITING_CONFIRMATION_TEXT}`"
+    reworded = text.replace(footer, "`exit 2: all passed.`")
+    assert reworded != text
+    assert awaiting_footer_problems(reworded) == [f"the footer {render.AWAITING_CONFIRMATION_TEXT!r} is not named"]
+    as_row = _planted_row(reworded, "Code", f"| 2 | Awaiting confirmation. | {footer} |")
+    assert awaiting_footer_problems(as_row) == [f"the footer {render.AWAITING_CONFIRMATION_TEXT!r} is not named"]
+    assert exit_code_problems(as_row)[0] == "exit codes: '2' is listed twice"
 
 
 def test_reference_skip_reasons_match_the_code() -> None:

@@ -178,15 +178,9 @@ class Protect:
         stdin = self.stdin or sys.stdin
         if not cli.confirm(change, verb=Verb.PROTECT, yes=request.yes, stdin=stdin, stdout=err):
             _say(err, ["ssc-guardian: not confirmed; nothing written. Add --yes to confirm in advance."])
-            collector.skipped.append(
-                Skip(
-                    PYPI,
-                    None,
-                    SkipReason.CHECK_ERROR,
-                    detail="not confirmed; nothing written",
-                    site="protect.not-confirmed",
-                )
-            )
+            # The change was shown and not confirmed (#392); any other skip or finding collected
+            # above keeps its own reason, so a failed check still reads as one.
+            collector.skipped.append(Skip(PYPI, None, SkipReason.AWAITING_CONFIRMATION, site="protect.not-confirmed"))
             return collector.result()
         self._write(changes, collector, err)
         return collector.result()

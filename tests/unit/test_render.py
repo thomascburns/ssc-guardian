@@ -35,6 +35,7 @@ from ssc_guardian.render import (
     CONTRACT,
     FORMAT_VERSION,
     ToolInfo,
+    awaits_confirmation_only,
     escape_controls,
     strip_controls,
     to_json,
@@ -409,10 +410,63 @@ def test_local_install_skip_is_out_of_scope_in_json_and_its_detail_is_text_only(
     doc = json.loads(to_json(result, TOOL))
     assert doc["skipped"] == [{"ecosystem": "pypi", "place": VENV, "reason": "local-install", "in_scope": False}]
     assert doc["summary"]["skipped_out_of_scope"] == 1 and doc["summary"]["skipped_in_scope"] == 0
-    assert doc["exit_code"] == 0 and doc["format_version"] == FORMAT_VERSION == "1.0"
+    assert doc["exit_code"] == 0 and doc["format_version"] == FORMAT_VERSION == "1.1"
     assert "/Users/me/tool" not in to_json(result, TOOL)
     text = to_text(result, TOOL)
     assert f"{VENV}: installed from a local folder; the upload age was not checked ({detail}) [out of scope]" in text
+
+
+AWAITING_FOOTER = "exit 2: every check passed; nothing written until confirmed."
+FAILED_FOOTER = "exit 2: a check could not finish. Skipped is unknown, not safe."
+
+
+def _awaiting(*others: Skip, findings: tuple[Any, ...] = ()) -> Result:
+    """An install result whose change was shown and not confirmed, with ``others`` beside it."""
+    mine = Skip(Ecosystem.PYPI, None, SkipReason.AWAITING_CONFIRMATION)
+    return Result(Verb.INSTALL, findings=findings, checked=(Checked(Ecosystem.PYPI, VENV),), skipped=(mine, *others))
+
+
+def test_footer_for_a_result_awaiting_confirmation() -> None:
+    # #392: the new footer only when every in-scope skip is awaiting-confirmation.
+    alone = _awaiting()
+    assert awaits_confirmation_only(alone)
+    assert to_text(alone, TOOL).endswith(f", {AWAITING_FOOTER}\n")
+    assert json.loads(to_json(alone, TOOL))["exit_code"] == 2
+    # An out-of-scope skip beside it changes nothing.
+    filtered = _awaiting(Skip(Ecosystem.GITHUB_ACTIONS, None, SkipReason.FILTERED))
+    assert awaits_confirmation_only(filtered) and to_text(filtered, TOOL).endswith(f", {AWAITING_FOOTER}\n")
+    # Negative: a check-error beside it keeps the old footer; so does a lone check-error.
+    mixed = _awaiting(Skip(Ecosystem.PYPI, VENV, SkipReason.CHECK_ERROR))
+    assert not awaits_confirmation_only(mixed)
+    assert mixed.exit_code is ExitCode.INCOMPLETE
+    assert to_text(mixed, TOOL).endswith(f", {FAILED_FOOTER}\n")
+    failed = Result(Verb.CHECK, skipped=(Skip(Ecosystem.PYPI, VENV, SkipReason.CHECK_ERROR),))
+    assert not awaits_confirmation_only(failed) and to_text(failed, TOOL).endswith(f", {FAILED_FOOTER}\n")
+    # A violation beside it: exit 1 and its own footer (1 wins over 2).
+    violation = make_finding(Rule.COOLDOWN, Ecosystem.PYPI, place=VENV, item="requests", version="2.32.4")
+    refused = _awaiting(findings=(violation,))
+    assert not awaits_confirmation_only(refused)
+    assert to_text(refused, TOOL).endswith(", exit 1: at least one violation.\n")
+    # Edge case: no skip at all is exit 0, never the new footer.
+    assert not awaits_confirmation_only(Result(Verb.INSTALL))
+
+
+def test_text_lists_awaiting_confirmation_under_its_own_heading() -> None:
+    # #392: the change awaiting a confirmation is no unknown area, so it has its own heading;
+    # every other skip stays under "Skipped (unknown, not safe):".
+    awaiting_line = "  pypi: the change was shown and not confirmed; nothing written [in scope]"
+    alone = to_text(_awaiting(), TOOL).splitlines()
+    assert alone[alone.index("Awaiting confirmation:") + 1] == awaiting_line
+    assert "Skipped (unknown, not safe):" not in alone
+    mixed = to_text(_awaiting(Skip(Ecosystem.PYPI, VENV, SkipReason.CHECK_ERROR, detail="boom")), TOOL).splitlines()
+    awaiting = mixed.index("Awaiting confirmation:")
+    skipped = mixed.index("Skipped (unknown, not safe):")
+    assert mixed[awaiting + 1 : awaiting + 3] == [awaiting_line, ""]
+    assert mixed[skipped + 1] == f"  pypi {VENV}: the check failed (boom) [in scope]"
+    assert sum(line == awaiting_line for line in mixed) == 1
+    assert json.loads(to_json(_awaiting(), TOOL))["skipped"] == [
+        {"ecosystem": "pypi", "place": None, "reason": "awaiting-confirmation", "in_scope": True}
+    ]
 
 
 @pytest.mark.parametrize("reason", list(SkipReason))

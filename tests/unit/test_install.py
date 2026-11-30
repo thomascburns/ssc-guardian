@@ -33,7 +33,7 @@ from typing import Any
 
 import pytest
 
-from ssc_guardian import cli, pinned_pip, policy
+from ssc_guardian import cli, net, pinned_pip, policy
 from ssc_guardian.binding import BindingError, Reported, bind, read_report
 from ssc_guardian.commands import install as install_module
 from ssc_guardian.commands.check_envs import CheckEnvs
@@ -43,11 +43,13 @@ from ssc_guardian.feeds import github_advisories, pypi
 from ssc_guardian.feeds.kev import CATALOG_URL
 from ssc_guardian.findings import Ecosystem, Verb
 from ssc_guardian.grammars import MalformedValueError
-from ssc_guardian.net import OSV_QUERYBATCH_URL, Client, Response
+from ssc_guardian.net import OSV_QUERYBATCH_URL, Client, FeedError, Response
 from ssc_guardian.plugin import PlannedFile, Requirement
 from ssc_guardian.plugins.pip import PipPlugin
 from tests.refusal_sites import refuses
 from tests.unit.test_discovery import add_dist, fake_mac, make_base, make_venv
+from tests.unit.test_net import answer as http_answer
+from tests.unit.test_net import wire
 
 pytestmark = pytest.mark.unit
 
@@ -730,6 +732,29 @@ def test_pinned_pip_hash_mismatch_fails(tmp_path: Path, monkeypatch: pytest.Monk
     cached.parent.mkdir(parents=True, exist_ok=True)
     cached.write_bytes(b"tampered")
     assert pinned_pip.wheel_bytes(Client(transport=Feeds(wheel=good), sleep=lambda _: None), home) == good
+    assert cached.read_bytes() == good
+
+
+def test_cut_wheel_is_cut_short_not_a_hash_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A wheel body shorter than its Content-Length, through the real urllib transport over
+    # fake sockets: refused by length, never compared with the pin, never cached.
+    home = str(tmp_path / "home")
+    good = b"the pinned wheel, whole"
+    monkeypatch.setattr(pinned_pip, "SHA256", hashlib.sha256(good).hexdigest())
+    cached = Path(pinned_pip.cache_dir(home)) / f"{pinned_pip.SHA256}.whl"
+    cut = http_answer(good[:-7], length=len(good))
+    fake = wire(monkeypatch, cut)
+    said = f"files.pythonhosted.org sent a body cut short: got {len(good) - 7} of {len(good)} bytes after 2 retries"
+    with refuses("net.feed-retries-exhausted"), pytest.raises(FeedError, match=re.escape(said)) as raised:
+        pinned_pip.wheel_bytes(Client(transport=net.urllib_transport, sleep=lambda _: None), home)
+    assert "SHA-256" not in str(raised.value)
+    assert not isinstance(raised.value, pinned_pip.PinnedPipError)
+    assert len(fake.sockets) == 3
+    assert not cached.exists()
+
+    # The whole wheel, over the same transport, matches the pin and is cached.
+    wire(monkeypatch, cut, http_answer(good))
+    assert pinned_pip.wheel_bytes(Client(transport=net.urllib_transport, sleep=lambda _: None), home) == good
     assert cached.read_bytes() == good
 
 
@@ -2018,7 +2043,7 @@ def test_refusal_text_changes_no_exit_code_or_json(tmp_path: Path) -> None:
     feeds = FitFeeds(tag=WINDOWS_ONLY, requires=">=3.14")
     code, result, _ = run(handler(tmp_path, FakePip(), feeds, host=MAC), venv(tmp_path), "demo==1.0")
     assert code == result["exit_code"] == 1
-    assert result["format_version"] == "1.0"
+    assert result["format_version"] == "1.1"
     (finding,) = result["findings"]
     assert (finding["rule"], finding["item"], finding["version"]) == ("known-vulnerability", "demo", "1.0")
     assert [o["kind"] for o in finding["options"]] == ["remove", "exception"]
@@ -2239,3 +2264,64 @@ def test_venv_path_with_a_control_character_never_reaches_output(tmp_path: Path)
     assert [(f.rule.value, f.malformed_field) for f in result.findings] == [("malformed-name", "place")]
     assert not set(CONTROLS) & set(err.getvalue())
     assert runner.checks == [] and runner.installs == []
+
+
+# --- a change shown and not confirmed (#392) -----------------------------------------------
+
+AWAITING = {"ecosystem": "pypi", "in_scope": True, "place": None, "reason": "awaiting-confirmation"}
+
+
+def test_unconfirmed_install_whose_checks_pass_awaits_confirmation(tmp_path: Path) -> None:
+    # No --yes and no terminal: every check passed and the change was shown, so the one skip says
+    # the change awaits a confirmation, never that a check failed. Exit 2 keeps D15's meaning.
+    target, runner = venv(tmp_path), FakePip()
+    before = tree(target)
+    with refuses("install.not-confirmed"):
+        code, result, err = run(handler(tmp_path, runner), target, "demo==1.1", yes=False)
+    assert code == result["exit_code"] == 2
+    assert result["findings"] == []
+    assert result["skipped"] == [AWAITING]
+    assert "check-error" not in json.dumps(result)
+    assert result["summary"] == {
+        "checked": 1,
+        "notices": 0,
+        "skipped_in_scope": 1,
+        "skipped_out_of_scope": 0,
+        "violations": 0,
+        "warnings": 0,
+    }
+    assert "ssc-guardian: not confirmed; nothing installed. Add --yes to confirm in advance." in err
+    assert runner.installs == [] and tree(target) == before
+
+
+def test_unconfirmed_install_that_is_refused_has_no_skip(tmp_path: Path) -> None:
+    # Negative: a vulnerable exact request never reaches the question, so it is exit 1 with its
+    # violation and no awaiting-confirmation skip.
+    runner = FakePip()
+    code, result, _ = run(handler(tmp_path, runner), venv(tmp_path), "demo==1.0", yes=False)
+    assert code == result["exit_code"] == 1
+    assert [(f["rule"], f["level"]) for f in result["findings"]] == [("known-vulnerability", "violation")]
+    assert result["skipped"] == []
+    assert runner.installs == []
+
+
+def test_confirmed_install_has_no_skip(tmp_path: Path) -> None:
+    runner = FakePip()
+    code, result, _ = run(handler(tmp_path, runner), venv(tmp_path), "demo==1.1", yes=True)
+    assert code == result["exit_code"] == 0
+    assert result["skipped"] == []
+    assert [[(f.item.name, f.item.version) for f in files] for files in runner.installs] == [[("demo", "1.1")]]
+
+
+def test_unconfirmed_install_is_idempotent_on_re_run(tmp_path: Path) -> None:
+    target = venv(tmp_path)
+    before = tree(target)
+    runs = []
+    for _ in range(2):
+        runner = FakePip()
+        with refuses("install.not-confirmed"):
+            runs.append(run(handler(tmp_path, runner), target, "demo==1.1", yes=False))
+        assert runner.installs == []
+    assert runs[0] == runs[1]  # the same exit code, JSON and messages
+    assert runs[0][0] == 2 and runs[0][1]["skipped"] == [AWAITING]
+    assert tree(target) == before

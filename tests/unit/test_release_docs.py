@@ -10,17 +10,30 @@ name (``ssc_guardian-<version>-py3-none-any.whl``) and every release tag
 (``v<version>-reference``) in them names that version. A tag starts with ``v`` and a digit, so
 the rule name ``moving-reference`` is not one, and a glob such as ``ssc_guardian-*.whl`` is not a
 wheel name. Each document must name at least one wheel or tag, so an emptied document is not a
-silent pass. The changelogs, docs/changelog.md included, and output captured from an earlier
-release are history and are not read.
+silent pass. The changelogs and output captured from an earlier release are history and are not
+checked.
+
+A pre-release is checked in while a release candidate is tried, and it is never published, so the
+documents keep naming the last release. A version is a pre-release when the whole of it is
+``<major>.<minor>.<patch>`` followed by ``a<n>``, ``b<n>``, ``rc<n>`` or ``.dev<n>``
+(``is_prerelease``); every other version is a release and is checked as above. For a pre-release
+the documents must name the last release, the version of the first ``## <version> (<YYYY-MM-DD>)``
+heading in the published ``docs/changelog.md`` (newest first), so a wheel name or tag of the
+pre-release itself, such as ``1.0.2rc1``'s rehearsal tag ``v1.0.2-rc1-reference``
+(``rehearsal_tag``), is a problem. The release workflow guard uses the same rule
+(``is_prerelease``, ``rehearsal_tag``).
 
 It fails closed: an unreadable or malformed ``pyproject.toml``, a missing version, and a missing
-or unreadable document are each a problem, never a pass. Each check runs on this checkout and on
+or unreadable document are each a problem, never a pass; so are, for a pre-release, an unreadable
+``docs/changelog.md`` and one with no dated heading. Each check runs on this checkout and on
 planted copies under ``tmp_path``. It reads files only and gives the same result on a re-run.
 No network.
 
 A second guard (#353) checks that README.md, SECURITY.md, CONTRIBUTING.md and the release notes
 in ``.github/workflows/release.yml`` call Guardian "a reference implementation", the owner's
-name for it since 2026-11-19. It bans no phrase: "reference release" stays correct English, and
+name for it since 2026-11-19, and "suitable for development work, not production", the owner's
+wording since 2026-11-29 (#425). One read of each document serves both phrases, and each missing
+phrase is its own problem. It bans no phrase: "reference release" stays correct English, and
 the 1.0.0 history keeps it. The notes are the text the release step assigns to ``notes``, read
 with Guardian's own YAML reader; a missing document, an unreadable workflow and a release step
 that assigns no notes are each a problem, never a pass.
@@ -65,9 +78,52 @@ DOCUMENTS = (
 _WHEEL = re.compile(r"ssc_guardian-(\d[\w.+]*?)-py3-none-any\.whl")
 _TAG = re.compile(r"\bv(\d[\w.-]*?)-reference\b")
 
+# The published history of releases, newest first; read only for a pre-release.
+PUBLIC_CHANGELOG = "docs/changelog.md"
+_PRERELEASE = re.compile(r"(?P<release>\d+\.\d+\.\d+)(?:a\d+|b\d+|(?P<rc>rc\d+)|\.dev\d+)", re.ASCII)
+_RELEASE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
+_DATED_HEADING = re.compile(r"^## (\S+) \(\d{4}-\d{2}-\d{2}\)[ \t]*$", re.MULTILINE | re.ASCII)
+
+
+def is_prerelease(version: str) -> bool:
+    """True when the whole of ``version`` is ``<major>.<minor>.<patch>`` and then ``a<n>``,
+    ``b<n>``, ``rc<n>`` or ``.dev<n>``; every other version is checked as a release."""
+    return _PRERELEASE.fullmatch(version) is not None
+
+
+def rehearsal_tag(version: str) -> str | None:
+    """The tag a release candidate builds under (``1.0.2rc1`` gives ``v1.0.2-rc1-reference``);
+    None for any other version, since only ``<x.y.z>rc<n>`` has a tag form."""
+    match = _PRERELEASE.fullmatch(version)
+    if match is None or match.group("rc") is None:
+        return None
+    return f"v{match.group('release')}-{match.group('rc')}-reference"
+
+
+def named_release(version: str, root: Path) -> str:
+    """The release the published documents name while ``version`` is checked in: ``version``
+    itself for a release; for a pre-release, the version of the first dated heading in
+    ``root / PUBLIC_CHANGELOG``. Raises ValueError, with the problem as its message, for a
+    pre-release whose changelog cannot be read, has no dated heading, or whose newest dated
+    heading is not a ``<major>.<minor>.<patch>`` release."""
+    if not is_prerelease(version):
+        return version
+    try:
+        text = (root / PUBLIC_CHANGELOG).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read {PUBLIC_CHANGELOG}: {exc}") from exc
+    heading = _DATED_HEADING.search(text)
+    if heading is None:
+        raise ValueError(f"pre-release {version}: {PUBLIC_CHANGELOG} has no '## <version> (<YYYY-MM-DD>)' heading")
+    last = heading.group(1)
+    if _RELEASE.fullmatch(last) is None:
+        raise ValueError(f"pre-release {version}: the newest heading in {PUBLIC_CHANGELOG} names {last}, not a release")
+    return last
+
 
 def release_doc_problems(pyproject: Path, root: Path, documents: Sequence[str] = DOCUMENTS) -> list[str]:
-    """Return every wheel name or tag in ``documents`` that is not ``pyproject``'s version."""
+    """Return every wheel name or tag in ``documents`` that is not the release
+    ``pyproject``'s version names (``named_release``)."""
     try:
         project = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -75,6 +131,10 @@ def release_doc_problems(pyproject: Path, root: Path, documents: Sequence[str] =
     version = project.get("version") if isinstance(project, dict) else None
     if not isinstance(version, str) or not version.strip():
         return [f"{pyproject.name} has no text [project] version"]
+    try:
+        version = named_release(version, root)
+    except ValueError as exc:
+        return [str(exc)]
 
     problems: list[str] = []
     for name in documents:
@@ -96,9 +156,10 @@ def release_doc_problems(pyproject: Path, root: Path, documents: Sequence[str] =
 
 
 def _copy(tmp_path: Path) -> Path:
-    """Copy ``pyproject.toml`` and the documents into ``tmp_path``; return the copy's root."""
+    """Copy ``pyproject.toml``, ``docs/changelog.md`` and the documents into ``tmp_path``; return
+    the copy's root."""
     shutil.copyfile(PYPROJECT, tmp_path / "pyproject.toml")
-    for name in DOCUMENTS:
+    for name in (*DOCUMENTS, PUBLIC_CHANGELOG):
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / name, target)
@@ -116,6 +177,11 @@ def _plant(root: Path, name: str, line: str) -> int:
     return text.count("\n")
 
 
+def _checked_in_release() -> str:
+    """The release this checkout's documents must name (``named_release``)."""
+    return named_release(tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"], REPO)
+
+
 def test_docs_name_the_checked_in_release() -> None:
     assert release_doc_problems(PYPROJECT, REPO) == []
 
@@ -124,7 +190,7 @@ def test_planted_old_wheel_name_fails(tmp_path: Path) -> None:
     root = _copy(tmp_path)
     assert release_doc_problems(root / "pyproject.toml", root) == []
     number = _plant(root, "README.md", "uv tool install ./ssc_guardian-1.0.0-py3-none-any.whl")
-    version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    version = _checked_in_release()
     assert release_doc_problems(root / "pyproject.toml", root) == [
         f"README.md:{number}: wheel ssc_guardian-1.0.0-py3-none-any.whl is not release {version}"
     ]
@@ -133,7 +199,7 @@ def test_planted_old_wheel_name_fails(tmp_path: Path) -> None:
 def test_planted_old_tag_fails(tmp_path: Path) -> None:
     root = _copy(tmp_path)
     number = _plant(root, "SECURITY.md", "gh release verify v1.0-reference -R thomascburns/ssc-guardian")
-    version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    version = _checked_in_release()
     assert release_doc_problems(root / "pyproject.toml", root) == [
         f"SECURITY.md:{number}: tag v1.0-reference is not release {version}"
     ]
@@ -182,6 +248,122 @@ def test_release_docs_check_is_idempotent(tmp_path: Path) -> None:
     assert len(first) == 2
 
 
+# --- a pre-release names the last release ---------------------------------------------
+
+_HISTORY = "# Changelog\n\n## 1.0.1 (2026-11-19)\n\n- fixed\n\n## 1.0.0 (2026-11-16)\n\n- first\n"
+_LAST_WHEEL = "ssc_guardian-1.0.1-py3-none-any.whl"
+_LAST_TAG = "v1.0.1-reference"
+
+
+def _plant_tree(root: Path, version: str, history: str | None = _HISTORY) -> Path:
+    """Plant a ``pyproject.toml`` at ``version``, ``docs/changelog.md`` holding ``history`` (none
+    when None) and each document naming the 1.0.1 wheel and tag; return the ``pyproject.toml``."""
+    (root / "docs").mkdir(parents=True, exist_ok=True)
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text(f'[project]\nname = "x"\nversion = "{version}"\n', encoding="utf-8")
+    if history is not None:
+        (root / PUBLIC_CHANGELOG).write_text(history, encoding="utf-8")
+    for name in DOCUMENTS:
+        (root / name).write_text(
+            f"# {name}\n\nuv tool install ./{_LAST_WHEEL}\ngh release download {_LAST_TAG}\n", encoding="utf-8"
+        )
+    return pyproject
+
+
+@pytest.mark.parametrize(
+    ("version", "prerelease", "tag"),
+    [
+        pytest.param("1.0.2rc1", True, "v1.0.2-rc1-reference", id="rc"),
+        pytest.param("10.20.30rc12", True, "v10.20.30-rc12-reference", id="rc-many-digits"),
+        pytest.param("1.0.2a1", True, None, id="alpha"),
+        pytest.param("1.0.2b3", True, None, id="beta"),
+        pytest.param("1.0.2.dev0", True, None, id="dev"),
+        pytest.param("1.0.2", False, None, id="release"),
+        # Negative controls: only the whole version decides, so a near miss is a release.
+        pytest.param("1.0.2rc", False, None, id="rc-without-number"),
+        pytest.param("1.0.2-rc1", False, None, id="rc-with-dash"),
+        pytest.param("1.0.2rc1.post1", False, None, id="rc-then-post"),
+        pytest.param("1.0rc1", False, None, id="two-part-rc"),
+        pytest.param("x1.0.2rc1", False, None, id="leading-text"),
+        pytest.param("1.0.2rc1 ", False, None, id="trailing-space"),
+        pytest.param("1.0.2dev0", False, None, id="dev-without-dot"),
+        pytest.param("1.0.2.dev", False, None, id="dev-without-number"),
+        pytest.param("\uff11.0.2rc1", False, None, id="non-ascii-digit"),
+    ],
+)
+def test_prerelease_is_decided_by_the_whole_version(version: str, prerelease: bool, tag: str | None) -> None:
+    assert is_prerelease(version) is prerelease
+    assert rehearsal_tag(version) == tag
+
+
+@pytest.mark.parametrize("version", ["1.0.2rc1", "1.0.2.dev0", "1.0.2a1"])
+def test_prerelease_docs_name_the_last_release(tmp_path: Path, version: str) -> None:
+    pyproject = _plant_tree(tmp_path, version)
+    assert named_release(version, tmp_path) == "1.0.1"
+    assert release_doc_problems(pyproject, tmp_path) == []
+    # A release is checked as before: the same documents fail for 1.0.2.
+    release = _plant_tree(tmp_path / "release", "1.0.2")
+    assert len(release_doc_problems(release, tmp_path / "release")) == 2 * len(DOCUMENTS)
+    # Error path: for a pre-release, a missing document is still a problem, never a pass.
+    (tmp_path / "SECURITY.md").unlink()
+    problems = release_doc_problems(pyproject, tmp_path)
+    assert len(problems) == 1 and problems[0].startswith("cannot read SECURITY.md: "), problems
+
+
+def test_release_never_reads_the_published_changelog(tmp_path: Path) -> None:
+    """A release names itself, with no ``docs/changelog.md`` to read."""
+    pyproject = _plant_tree(tmp_path, "1.0.1", history=None)
+    assert named_release("1.0.1", tmp_path) == "1.0.1"
+    assert release_doc_problems(pyproject, tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        pytest.param(
+            "uv tool install ./ssc_guardian-1.0.2rc1-py3-none-any.whl",
+            "wheel ssc_guardian-1.0.2rc1-py3-none-any.whl",
+            id="wheel",
+        ),
+        pytest.param("gh release download v1.0.2-rc1-reference", "tag v1.0.2-rc1-reference", id="tag"),
+    ],
+)
+def test_prerelease_wheel_in_a_doc_is_refused(tmp_path: Path, line: str, found: str) -> None:
+    """Negative control: the pre-release's own wheel or tag in README.md is reported."""
+    pyproject = _plant_tree(tmp_path, "1.0.2rc1")
+    assert release_doc_problems(pyproject, tmp_path) == []
+    number = _plant(tmp_path, "README.md", line)
+    assert release_doc_problems(pyproject, tmp_path) == [f"README.md:{number}: {found} is not release 1.0.1"]
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        pytest.param(None, "cannot read docs/changelog.md: ", id="missing"),
+        pytest.param(b"## 1.0.1 (2026-11-19)\n\xff\xfe\n", "cannot read docs/changelog.md: ", id="not-utf8"),
+        pytest.param("# Changelog\n\nNothing yet.\n", "pre-release 1.0.2rc1: docs/changelog.md has no", id="empty"),
+        pytest.param("# Changelog\n\n## 1.0.1\n", "pre-release 1.0.2rc1: docs/changelog.md has no", id="undated"),
+        pytest.param("## 1.0.1 (19 November 2026)\n", "pre-release 1.0.2rc1: docs/changelog.md has no", id="bad-date"),
+        pytest.param("- ## 1.0.1 (2026-11-19)\n", "pre-release 1.0.2rc1: docs/changelog.md has no", id="not-heading"),
+        pytest.param(
+            "## 1.0.2rc1 (2026-11-25)\n\n## 1.0.1 (2026-11-19)\n",
+            "pre-release 1.0.2rc1: the newest heading in docs/changelog.md names 1.0.2rc1, not a release",
+            id="newest-not-a-release",
+        ),
+    ],
+)
+def test_prerelease_without_a_dated_heading_fails(tmp_path: Path, history: str | bytes | None, expected: str) -> None:
+    """Error path: a pre-release whose last release cannot be read is a problem, never a pass."""
+    pyproject = _plant_tree(tmp_path, "1.0.2rc1", history=history if isinstance(history, str) else None)
+    if isinstance(history, bytes):
+        (tmp_path / PUBLIC_CHANGELOG).write_bytes(history)
+    first = release_doc_problems(pyproject, tmp_path)
+    assert len(first) == 1 and first[0].startswith(expected), first
+    assert release_doc_problems(pyproject, tmp_path) == first
+    with pytest.raises(ValueError, match="docs/changelog.md"):
+        named_release("1.0.2rc1", tmp_path)
+
+
 # --- "a reference implementation" (#353) -------------------------------------------
 
 PHRASE = "reference implementation"
@@ -190,11 +372,15 @@ RELEASE_WORKFLOW = ".github/workflows/release.yml"
 NOTES_STEP = "Create the draft release"
 _NOTES = re.compile(r'^[ \t]*notes="((?:[^"\\]|\\.)*)"', re.MULTILINE)
 _PHRASE = re.compile(r"reference\s+implementation", re.IGNORECASE)
+# The owner's status wording since 2026-11-29 (#425); the four texts must all say it.
+STATUS_PHRASE = "suitable for development work, not production"
+_STATUS_PHRASE = re.compile(r"suitable\s+for\s+development\s+work,\s+not\s+production", re.IGNORECASE)
+_PHRASES = ((PHRASE, _PHRASE), (STATUS_PHRASE, _STATUS_PHRASE))
 
 
-def _says_phrase(text: str) -> bool:
-    """True when ``text`` holds the phrase, in any case, even where a line break splits it."""
-    return _PHRASE.search(text) is not None
+def _says_phrase(text: str, pattern: re.Pattern[str] = _PHRASE) -> bool:
+    """True when ``text`` holds the phrase, in any case, even where line breaks or extra spaces split it."""
+    return pattern.search(text) is not None
 
 
 def release_notes(workflow: Path) -> str:
@@ -223,7 +409,10 @@ def release_notes(workflow: Path) -> str:
 def reference_implementation_problems(
     root: Path, documents: Sequence[str] = PHRASE_DOCUMENTS, workflow: str = RELEASE_WORKFLOW
 ) -> list[str]:
-    """Each document under ``root``, and the release notes, that does not say ``PHRASE``."""
+    """Each phrase in ``_PHRASES`` that a document under ``root``, or the release notes, does not say.
+
+    Each text is read once and checked for every phrase, so a missing or unreadable one is a single
+    problem."""
     problems: list[str] = []
     for name in documents:
         try:
@@ -231,15 +420,19 @@ def reference_implementation_problems(
         except (OSError, UnicodeDecodeError) as exc:
             problems.append(f"cannot read {name}: {exc}")
             continue
-        if not _says_phrase(text):
-            problems.append(f"{name} does not say {PHRASE!r}")
+        problems += [
+            f"{name} does not say {phrase!r}" for phrase, pattern in _PHRASES if not _says_phrase(text, pattern)
+        ]
     try:
         notes = release_notes(root / workflow)
     except (OSError, UnicodeDecodeError, UnsupportedYamlError, LookupError) as exc:
         problems.append(f"cannot read the release notes in {workflow}: {exc}")
     else:
-        if not _says_phrase(notes):
-            problems.append(f"the release notes in {workflow} do not say {PHRASE!r}")
+        problems += [
+            f"the release notes in {workflow} do not say {phrase!r}"
+            for phrase, pattern in _PHRASES
+            if not _says_phrase(notes, pattern)
+        ]
     return problems
 
 
@@ -251,9 +444,9 @@ def _copy_phrase_documents(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _take_phrase_out(path: Path) -> None:
+def _take_phrase_out(path: Path, pattern: re.Pattern[str] = _PHRASE, replacement: str = "reference build") -> None:
     text = path.read_text(encoding="utf-8")
-    planted, count = _PHRASE.subn("reference build", text)
+    planted, count = pattern.subn(replacement, text)
     assert count, f"{path.name} held no phrase to take out"
     path.write_text(planted, encoding="utf-8")
 
@@ -276,7 +469,10 @@ def test_documents_call_guardian_a_reference_implementation(tmp_path: Path) -> N
 
 def test_phrase_split_by_a_line_break_still_counts(tmp_path: Path) -> None:
     root = _copy_phrase_documents(tmp_path)
-    (root / "SECURITY.md").write_text("# Security\n\nThis is a reference\nimplementation.\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text(
+        "# Security\n\nThis is a reference\nimplementation.\nIt is suitable for development work, not production.\n",
+        encoding="utf-8",
+    )
     assert reference_implementation_problems(root) == []
 
 
@@ -320,6 +516,44 @@ def test_reference_implementation_check_is_idempotent(tmp_path: Path) -> None:
     _take_phrase_out(root / "README.md")
     first = reference_implementation_problems(root)
     assert first == reference_implementation_problems(root) == [f"README.md does not say {PHRASE!r}"]
+
+
+def test_documents_say_suitable_for_development_work(tmp_path: Path) -> None:
+    assert reference_implementation_problems(REPO) == []
+    # The notes say the owner's status wording on their first line, after the reference phrase.
+    assert STATUS_PHRASE in release_notes(REPO / RELEASE_WORKFLOW).splitlines()[0]
+    # Negative control: a planted copy with the status phrase taken out fails, one text at a time.
+    expected = {
+        **{name: f"{name} does not say {STATUS_PHRASE!r}" for name in PHRASE_DOCUMENTS},
+        RELEASE_WORKFLOW: f"the release notes in {RELEASE_WORKFLOW} do not say {STATUS_PHRASE!r}",
+    }
+    for name, problem in expected.items():
+        root = _copy_phrase_documents(tmp_path / name.replace("/", "_"))
+        assert reference_implementation_problems(root) == []
+        _take_phrase_out(root / name, _STATUS_PHRASE, "fit for some uses")
+        assert reference_implementation_problems(root) == [problem]
+
+
+def test_status_phrase_split_by_a_line_break_still_counts(tmp_path: Path) -> None:
+    root = _copy_phrase_documents(tmp_path)
+    (root / "CONTRIBUTING.md").write_text(
+        "# Contributing\n\nA reference implementation, suitable for development\nwork,   not production.\n",
+        encoding="utf-8",
+    )
+    assert reference_implementation_problems(root) == []
+
+
+def test_old_production_wording_alone_fails(tmp_path: Path) -> None:
+    root = _copy_phrase_documents(tmp_path)
+    workflow = root / RELEASE_WORKFLOW
+    text = workflow.read_text(encoding="utf-8")
+    current = "suitable for development work, not production. It has no support"
+    assert text.count(current) == 1
+    workflow.write_text(text.replace(current, "not for production, with no support"), encoding="utf-8")
+    assert "not for production" in release_notes(workflow)
+    assert reference_implementation_problems(root) == [
+        f"the release notes in {RELEASE_WORKFLOW} do not say {STATUS_PHRASE!r}"
+    ]
 
 
 # --- the local-only paragraph (#354) ------------------------------------------------

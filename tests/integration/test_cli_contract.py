@@ -65,8 +65,9 @@ def _run(argv: list[str], **kwargs: Any) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
-# The JSON format 1.0 key sets, written out here rather than read from render.CONTRACT,
-# so a key added to both the renderer and its constant still fails this test.
+# The JSON format 1.1 key sets (1.1 added a skip reason, not a key), written out here rather
+# than read from render.CONTRACT, so a key added to both the renderer and its constant still
+# fails this test.
 EXPECTED_KEYS = {
     "result": {
         "format_version", "tool", "command", "exit_code", "summary", "findings", "checked", "skipped", "overrides",
@@ -91,7 +92,7 @@ def test_renderer_constant_matches_the_written_contract() -> None:
 
 def _assert_contract(doc: dict[str, Any]) -> None:
     assert set(doc) == EXPECTED_KEYS["result"]
-    assert doc["format_version"] == "1.0" == FORMAT_VERSION
+    assert doc["format_version"] == "1.1" == FORMAT_VERSION
     assert set(doc["tool"]) == EXPECTED_KEYS["tool"]
     assert set(doc["summary"]) == EXPECTED_KEYS["summary"]
     assert set(doc["overrides"]) == EXPECTED_KEYS["overrides"]
@@ -195,6 +196,34 @@ def test_real_cli_json_matches_contract(tmp_path: Path) -> None:
     assert proc.returncode == doc["exit_code"] == 0
     assert doc["checked"] == [{"ecosystem": "github-actions", "place": str(folder)}]
     assert {(s["ecosystem"], s["reason"]) for s in doc["skipped"]} == {("pypi", "filtered")}
+
+
+def test_real_process_exit_code_matches_json(tmp_path: Path) -> None:
+    # #397: the process's exit code is the JSON's exit_code, and exit 2 has no violation.
+    # Offline: a workflow Guardian's YAML subset refuses (an anchor) is an unfinished check
+    # before any Action is looked up, and a malformed package name is a violation before the
+    # install runs, so nothing reaches the network and nothing is written outside tmp_path.
+    folder = tmp_path.resolve() / "anchored"
+    (folder / ".git").mkdir(parents=True)
+    (folder / ".github" / "workflows").mkdir(parents=True)
+    anchored = "on: [push]\njobs:\n  a: &x\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n  b: *x\n"
+    (folder / ".github" / "workflows" / "ci.yml").write_text(anchored)
+    venv = tmp_path.resolve() / "venv"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_") and k != "GH_TOKEN"}
+    env.update({"PYTHONPATH": str(REPO / "src"), "HOME": str(tmp_path.resolve())})
+    for argv, wanted in (
+        (["check", "--repo", str(folder), "--json"], 2),
+        (["install", "--venv", str(venv), "requests>=2", "--json"], 1),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-m", "ssc_guardian", *argv], capture_output=True, text=True, env=env, check=False
+        )
+        doc = json.loads(proc.stdout)
+        _assert_contract(doc)
+        assert proc.returncode == doc["exit_code"] == wanted, argv
+        violations = [f for f in doc["findings"] if f["level"] == "violation"]
+        assert len(violations) == doc["summary"]["violations"] == (1 if wanted == 1 else 0)
+    assert not venv.exists()
 
 
 def test_check_and_protect_are_wired() -> None:

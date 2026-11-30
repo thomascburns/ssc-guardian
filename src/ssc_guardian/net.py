@@ -38,6 +38,12 @@
   sent. A secondary limit waits the time GitHub gives, at most 60 s and at most 3 retries.
 - **OSV, PyPI, CISA.** A fixed timeout per request; at most 2 retries within 60 s. A failed
   request raises :class:`FeedError` (exit 2), never an empty answer.
+- **Whole bodies.** A body shorter than its Content-Length, or a chunked body that ends early,
+  is cut short (:class:`BodyCutShortError`): retried like a connection failure, then a
+  :class:`FeedError`. It never reaches the JSON parser or a hash compare. Requests ask the
+  server to keep the connection open (:class:`KeepConnectionOpenHTTPSConnection`), a workaround
+  for Claude Code's sandbox proxy (https://github.com/anthropics/claude-code/issues/112309), to
+  be removed once that issue is fixed; the length check is not part of it and stays.
 - **Cache.** :class:`ShaCache` keeps only content addressed by a commit: its file names come
   from a repository ID and a validated 40-hex SHA, and from nothing else.
 """
@@ -46,9 +52,11 @@ from __future__ import annotations
 
 import base64
 import grp
+import http.client
 import json
 import os
 import re
+import ssl
 import stat
 
 # Runs only gh auth token (plan §2.3 boundary item 3); owner-approved, issue #39.
@@ -62,8 +70,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import Message
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from pathlib import Path
+from typing import Any
 
 from ssc_guardian.findings import IncompleteCheckError, SkipReason, record_site
 from ssc_guardian.grammars import Field, check
@@ -353,8 +362,15 @@ class Response:
 
 
 # One HTTP exchange: (request, timeout, byte limit) -> response. It never follows a redirect;
-# it raises OSError (urllib.error.URLError, TimeoutError) when no response arrives.
+# it raises OSError (urllib.error.URLError, TimeoutError) when no whole response arrives, and
+# BodyCutShortError, an OSError, when the body ends early.
 Transport = Callable[[urllib.request.Request, float, int], Response]
+
+
+class BodyCutShortError(OSError):
+    """A body shorter than its Content-Length, or a chunked body that ended early: no whole
+    response arrived. :class:`Client` retries it as it does a connection failure, then raises
+    :class:`FeedError` with this message, which names the host and the bytes received."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -364,13 +380,114 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect())
+def _keep_open(header: str | bytes, values: tuple[Any, ...]) -> tuple[Any, ...]:
+    """``keep-alive`` in place of the values of a ``Connection`` header; others unchanged.
+
+    Part of the workaround for Claude Code's sandbox proxy
+    (https://github.com/anthropics/claude-code/issues/112309): removed with the keep-open classes
+    once that issue is fixed.
+    """
+    name = header.decode("latin-1") if isinstance(header, bytes) else header
+    return ("keep-alive",) if name.strip().lower() == "connection" else values
 
 
-def _read(response: HTTPResponse | urllib.error.HTTPError, url: str, limit: int) -> bytes:
-    body = response.read(limit + 1)
+class KeepConnectionOpenHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection that never asks the server to close it.
+
+    urllib sends ``Connection: close`` with every request; this connection sends
+    ``Connection: keep-alive`` in its place and changes no other header. urllib still closes the
+    connection once the response is read, so no connection is reused between requests.
+
+    A workaround for Claude Code's sandbox proxy, which drops the end of a response body when the
+    server closes the connection: https://github.com/anthropics/claude-code/issues/112309. To be
+    removed once that issue is fixed.
+    """
+
+    def putheader(self, header: str | bytes, *values: Any) -> None:
+        super().putheader(header, *_keep_open(header, values))
+
+
+class KeepConnectionOpenHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib's HTTPS handler, opening a :class:`KeepConnectionOpenHTTPSConnection`.
+
+    Its TLS context is its own, made once: certificate and host-name checks on, as urllib's
+    default, offering HTTP/1.1 by ALPN as urllib's connection does. Every other step (the proxy
+    and its CONNECT tunnel, errors, redirects) is urllib's own.
+
+    A workaround for Claude Code's sandbox proxy, which drops the end of a response body when the
+    server closes the connection: https://github.com/anthropics/claude-code/issues/112309. To be
+    removed once that issue is fixed.
+    """
+
+    def __init__(self) -> None:
+        self.context = ssl.create_default_context()
+        self.context.set_alpn_protocols(["http/1.1"])
+        super().__init__(context=self.context)
+
+    def https_open(self, req: urllib.request.Request) -> HTTPResponse:
+        return self.do_open(KeepConnectionOpenHTTPSConnection, req, context=self.context)
+
+
+class KeepConnectionOpenHTTPConnection(http.client.HTTPConnection):
+    """The plain-HTTP twin of :class:`KeepConnectionOpenHTTPSConnection`. Guardian asks only for
+    HTTPS (:func:`_checked_url`); this exists so a loopback test server, which speaks plain HTTP,
+    runs through the same keep-open path.
+
+    A workaround for Claude Code's sandbox proxy, which drops the end of a response body when the
+    server closes the connection: https://github.com/anthropics/claude-code/issues/112309. To be
+    removed once that issue is fixed.
+    """
+
+    def putheader(self, header: str | bytes, *values: Any) -> None:
+        super().putheader(header, *_keep_open(header, values))
+
+
+class KeepConnectionOpenHTTPHandler(urllib.request.HTTPHandler):
+    """urllib's HTTP handler, opening a :class:`KeepConnectionOpenHTTPConnection`.
+
+    A workaround for Claude Code's sandbox proxy, which drops the end of a response body when the
+    server closes the connection: https://github.com/anthropics/claude-code/issues/112309. To be
+    removed once that issue is fixed.
+    """
+
+    def http_open(self, req: urllib.request.Request) -> HTTPResponse:
+        return self.do_open(KeepConnectionOpenHTTPConnection, req)
+
+
+# build_opener puts each handler given here in place of urllib's default of the same kind; the
+# proxy handler and the rest stay urllib's own.
+_OPENER = urllib.request.build_opener(_NoRedirect(), KeepConnectionOpenHTTPSHandler(), KeepConnectionOpenHTTPHandler())
+
+
+def _expected_length(status: int, headers: Message) -> int | None:
+    """The body length the headers promise: Content-Length, or None when the body is chunked,
+    has no length, or has none by its status. ``headers`` is the response's own header
+    message, whose ``get`` gives the first of repeated headers, as http.client reads them."""
+    encoding = headers.get("Transfer-Encoding") or ""
+    if status in (204, 304) or 100 <= status < 200 or "chunked" in encoding.lower():
+        return None
+    return _whole_number(headers.get("Content-Length"))
+
+
+def _cut_short(url: str, got: int, expected: int | None) -> BodyCutShortError:
+    of = "" if expected is None else f" of {expected}"
+    return BodyCutShortError(f"{_host(url)} sent a body cut short: got {got}{of} bytes")
+
+
+def _read(response: HTTPResponse | urllib.error.HTTPError, url: str, limit: int, expected: int | None = None) -> bytes:
+    """The body, at most ``limit`` bytes. ``expected`` is the length the headers promise
+    (:func:`_expected_length`)."""
+    try:
+        body = response.read(limit + 1)
+    except IncompleteRead as exc:  # a chunked body that ended early
+        raise _cut_short(url, len(exc.partial), expected) from exc
     if len(body) > limit:
         raise FeedError(f"{_host(url)} sent more than {limit} bytes", site="net.response-too-large")
+    # This length check is not part of the workaround for Claude Code's sandbox proxy (the
+    # keep-open classes above) and stays when they go: a sized read returns a body cut short
+    # with no error, whatever cut it, so only this check stops it reaching the JSON parser.
+    if expected is not None and len(body) < expected:
+        raise _cut_short(url, len(body), expected)
     return bytes(body)
 
 
@@ -379,15 +496,18 @@ def urllib_transport(request: urllib.request.Request, timeout: float, limit: int
     url = request.full_url
     try:
         with _OPENER.open(request, timeout=timeout) as response:
-            return Response(response.status, _lowered(response.headers), _read(response, url, limit), url)
+            headers = _lowered(response.headers)
+            body = _read(response, url, limit, _expected_length(response.status, response.headers))
+            return Response(response.status, headers, body, url)
     except urllib.error.HTTPError as exc:
         with exc:
             try:
-                return Response(exc.code, _lowered(exc.headers), _read(exc, url, limit), url)
+                headers = _lowered(exc.headers)
+                return Response(exc.code, headers, _read(exc, url, limit, _expected_length(exc.code, exc.headers)), url)
             except HTTPException as broken:
                 raise OSError(f"broken HTTP response ({type(broken).__name__})") from broken
     except HTTPException as exc:
-        # A malformed status line or a body cut short: no response arrived.
+        # A malformed status line, header or chunk-size line: no whole response arrived.
         raise OSError(f"broken HTTP response ({type(exc).__name__})") from exc
 
 
@@ -524,6 +644,8 @@ class Client:
         while True:
             try:
                 response = self._exchange("GET", url, None, accept, limit)
+            except BodyCutShortError as exc:
+                raise FeedError(str(exc), site="net.github-body-cut-short") from exc
             except OSError as exc:
                 raise FeedError(
                     f"{GITHUB_API} could not be reached ({type(exc).__name__})", site="net.could-not-reached"
@@ -567,6 +689,8 @@ class Client:
             wait: float | None = None
             try:
                 response = self._exchange(method, url, body, accept, limit)
+            except BodyCutShortError as exc:
+                cause = str(exc)
             except OSError as exc:
                 cause = f"{_host(url)} could not be reached ({type(exc).__name__})"
             else:

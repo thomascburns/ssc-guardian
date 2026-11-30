@@ -155,6 +155,9 @@ class SkipReason(StrEnum):
     DEFAULT_BRANCH_UNREADABLE = "default-branch-unreadable"
     CHECK_ERROR = "check-error"
     NOT_AVAILABLE = "not-available"
+    # In scope, but no check failed: every check finished and the change was shown, and nothing
+    # was written for want of a confirmation (D15, #392). Never a failure, so never raised.
+    AWAITING_CONFIRMATION = "awaiting-confirmation"
     # Out of scope: listed, never counted as clean, exit code unchanged.
     FILTERED = "filtered"
     LATER_RELEASE = "later-release"
@@ -901,6 +904,8 @@ class IncompleteCheckError(Exception):
     def __init__(self, reason: SkipReason, *, detail: str | None = None, site: str | None = None) -> None:
         if not reason.in_scope:
             raise ValueError(f"{reason} is an out-of-scope reason; a failed check is in scope")
+        if reason is SkipReason.AWAITING_CONFIRMATION:
+            raise ValueError(f"{reason} is no failure: only a command that showed its change builds it (#392)")
         super().__init__(reason.value)
         self.reason = reason
         self.skip_detail = detail

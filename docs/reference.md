@@ -3,7 +3,7 @@
 This page is for people who run Guardian and for the tools that read its output. It lists the
 commands and their flags, the exit codes, every rule and skip reason, the JSON format with a full
 example, the field grammars, the settings and override files and the lock file, as the current
-code has them (JSON format 1.0), including changes not yet in a release, such as the removed
+code has them (JSON format 1.1), including changes not yet in a release, such as the removed
 `default-scope` skip reason.
 
 It restates; it does not define. The definition is [docs/contracts.md](contracts.md), the frozen
@@ -90,7 +90,7 @@ Defined in [contracts §3](contracts.md#3-exit-codes-plan-22).
 |---|---|---|
 | 0 | Every rule met in what was checked. Warnings and notices may appear. | `exit 0: every rule met in what was checked.` |
 | 1 | At least one violation. For `install` and `pin`: refused because a rule failed; nothing written. | `exit 1: at least one violation.` |
-| 2 | A check could not finish (an in-scope skip), or a usage error. For `install` and `pin`: refused; nothing written, unless the write step itself fails part way. | `exit 2: a check could not finish. Skipped is unknown, not safe.` |
+| 2 | A check could not finish (an in-scope skip), a change was shown and not confirmed (`awaiting-confirmation`), or a usage error. For `install` and `pin`: refused; nothing written, unless the write step itself fails part way. | `exit 2: a check could not finish. Skipped is unknown, not safe.` |
 
 - **1 wins over 2.** Once a violation is known the result is 1, and the unfinished checks are
   still listed.
@@ -99,9 +99,34 @@ Defined in [contracts §3](contracts.md#3-exit-codes-plan-22).
   unless a violation is known; a malformed finding field is itself a violation (exit 1, see
   [Field grammars](#field-grammars)). A failure while building the parser, rendering or writing
   the output exits 2 with a fixed message on stderr, whatever was found; output already written
-  may be partial.
+  may be partial, or complete with an `exit_code` that differs from the process exit code.
 - **Warnings and notices never fail a run.** Each rule has one fixed level.
 - A usage error prints its message on stderr and no result.
+
+When the exit code is 2, no violation is known, and at least one in-scope skip is listed and
+every one is `awaiting-confirmation`, every check passed and only a confirmation is missing, so
+the text output's last line ends `exit 2: every check passed; nothing written until confirmed.`
+instead.
+Any other in-scope skip beside it keeps the footer in the table.
+
+### Reading a dry run
+
+`install`, `pin` and `protect` write only on a confirmation (a yes at the terminal, or `--yes`
+given in advance). Without one (you answer no, or there is no terminal and no `--yes`) they
+still run every check and show the change on stderr, then write nothing and exit 2. A run whose
+checks all passed lists one in-scope skip, `awaiting-confirmation`, and nothing else in scope:
+
+- **Checks passed, nothing written:** exit 2, no `violation` finding, at least one skip with
+  `"in_scope": true`, and every such skip has `"reason": "awaiting-confirmation"`. Run the same
+  command again with `--yes`, or answer yes at the terminal, to write the change.
+- **A check failed too:** exit 2 with another in-scope reason (such as `check-error`) beside
+  `awaiting-confirmation`. That reason keeps its meaning: that part is unknown, not safe.
+- **A rule failed:** exit 1. `install` and `pin` refuse before they ask; `protect` can still ask
+  about the installations it can protect, and lists `awaiting-confirmation` beside the violation.
+
+In text output the skip is listed under `Awaiting confirmation:`, never under
+`Skipped (unknown, not safe):`, which keeps every other skip. `acknowledge` and `override add`
+refuse `--json`; when declined at the terminal they still report `check-error` in this version.
 
 ## Rules and levels
 
@@ -140,8 +165,9 @@ there.
 
 Defined in [contracts §4](contracts.md#4-result-model-fixed-templates). A skip is never clean:
 every report lists what it checked and what it skipped, and why. An **in-scope** skip is a check
-that could not finish, and makes the run exit 2. An **out-of-scope** skip is listed for the record
-and leaves the exit code as it is.
+that could not finish, or a change shown and not confirmed (`awaiting-confirmation`), and makes
+the run exit 2. An **out-of-scope** skip is listed for the record and leaves the exit code as it
+is.
 
 | Reason | Scope | Text output says |
 |---|---|---|
@@ -152,6 +178,7 @@ and leaves the exit code as it is.
 | `default-branch-unreadable` | in scope | the default branch's settings could not be read |
 | `check-error` | in scope | the check failed |
 | `not-available` | in scope | this check is not available in this build |
+| `awaiting-confirmation` | in scope | the change was shown and not confirmed; nothing written |
 | `filtered` | out of scope | excluded by the scope or a filter |
 | `later-release` | out of scope | not covered until a later release |
 | `deeper-than-one-level` | out of scope | not checked: deeper than one level |
@@ -163,17 +190,22 @@ and leaves the exit code as it is.
 folder whose project file names it and whose version PyPI has no release for: only its upload age
 is excused, and every other rule applies.
 
+`awaiting-confirmation` is the one in-scope reason that is no failure: `install`, `pin` or
+`protect` finished its checks and showed the change, and nothing was written for want of a
+confirmation (see [Reading a dry run](#reading-a-dry-run)). It came with JSON format 1.1.
+
 The skip reason `default-scope` was removed with the default scope; no command emits it.
 
 ## JSON output
 
-Defined in [contracts §5](contracts.md#5-json-format-version-10). `--json` prints one object
+Defined in [contracts §5](contracts.md#5-json-format-version-11). `--json` prints one object
 with its keys sorted, in ASCII only. Every key is always present, as `null` or `[]` when empty.
 JSON is not offered by `acknowledge` and `override add`.
 
-**Versioning.** `format_version` is `"1.0"`. Adding a key, removing one or changing a value set is
+**Versioning.** `format_version` is `"1.1"`. Adding a key, removing one or changing a value set is
 a contract change: an additive change (a new value) raises the minor version, anything else the
-major version.
+major version. Format 1.1 added one skip reason, `awaiting-confirmation`, to format 1.0; nothing
+else changed.
 
 | Object | Keys | Notes |
 |---|---|---|
@@ -352,7 +384,7 @@ will differ.
       "via": []
     }
   ],
-  "format_version": "1.0",
+  "format_version": "1.1",
   "overrides": {
     "applied": [],
     "expired": [

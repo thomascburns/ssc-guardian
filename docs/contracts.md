@@ -26,6 +26,9 @@ Section numbers here do not change, because the source code cites them.
 with the decisions in §9. Frozen.** The settings, override and lock-file formats were added as
 each was approved (D1): §10 and §11 on 2026-11-03. The finding-ID formula froze when #4
 added version normalization (D18). Any change now needs owner approval (issue #2).
+On 2026-11-28 the owner approved one amendment (#397): the write-failure sentence in §3 now
+says the output already written may be complete with an `exit_code` that differs from the
+process exit code; no behaviour changed.
 
 This record covers the parts issue #2 builds: command names and flags, the result model, the
 finding ID, exit codes, the JSON shape, field grammars and the plug-in protocol, plus the npm
@@ -159,7 +162,7 @@ ID; exit codes; JSON shape; command names; plug-in protocol.
 |---|---|
 | 0 | Every rule met in what was checked. Warnings and notices may appear. |
 | 1 | At least one violation. For `install` and `pin`: refused because a rule failed; nothing written. |
-| 2 | A check could not finish, or a usage error. For `install` and `pin`: refused; nothing written, except when the write step itself fails part way (below). |
+| 2 | A check could not finish, or a usage error. A change shown and not confirmed (D15) is exit 2 with the in-scope skip `awaiting-confirmation`: its checks finished and nothing was written. For `install` and `pin`: refused; nothing written, except when the write step itself fails part way (below). |
 
 - **1 wins over 2.** Unfinished checks are still listed.
 - **A failed write step reports what it wrote.** `install` and `pin` write only after every
@@ -172,7 +175,8 @@ ID; exit codes; JSON shape; command names; plug-in protocol.
   for a handler that raises or that returns something
   other than a result for its own verb; the skip appears in the normal output. Building the
   parser, rendering and writing (including the final flush) are guarded too; a failure there
-  exits 2 with a fixed message on stderr (output already written may be partial). A closed or
+  exits 2 with a fixed message on stderr (output already written may be partial, or complete
+  with an `exit_code` that differs from the process exit code). A closed or
   broken stdout or stderr cannot change the exit code either: before returning, `main` flushes
   both, and points one that cannot be flushed (a broken pipe) at the null device, so Python's
   shutdown flush cannot turn the code into 120. Every `BaseException` is caught
@@ -228,10 +232,16 @@ ID; exit codes; JSON shape; command names; plug-in protocol.
 
 | In scope (exit 2) | Out of scope (exit unchanged) |
 |---|---|
-| `feed-failure`, `unknown-age`, `unsupported-yaml`, `rate-limit`, `default-branch-unreadable`, `check-error`, `not-available` | `filtered`, `later-release`, `deeper-than-one-level`, `local-install` |
+| `feed-failure`, `unknown-age`, `unsupported-yaml`, `rate-limit`, `default-branch-unreadable`, `check-error`, `not-available`, `awaiting-confirmation` | `filtered`, `later-release`, `deeper-than-one-level`, `local-install` |
 
 `default-scope` was removed with the default scope (#255), after which no command could emit it
 (#282).
+
+`awaiting-confirmation` (#392, format 1.1) is the one in-scope reason that is no failure: a
+writing command finished its checks, showed the change, and got no confirmation (declined, or
+no terminal and no `--yes`), so nothing was written (D15). Only `install`, `pin` and `protect`
+build it, at the question; a check never raises it (`IncompleteCheckError` refuses it). Any
+other skip or finding in the same result keeps its own reason.
 
 **Other enums:** ecosystems `pypi`, `github-actions`; labels `actively-exploited`,
 `registry-quarantined`; option kinds `replace`, `protect`, `remove`, `exception`; override
@@ -254,18 +264,24 @@ installs or pins exactly the option's item and version, uses `install` for `pypi
 finding's place, and only on a `pypi` finding. An
 `exception` option names `acknowledge` with its `OWNER/REPO`, or `override add` with no target.
 
-## 5. JSON format version 1.0
+## 5. JSON format version 1.1
 
 Output of `--json`: one object, keys sorted, ASCII only. Every key below is always present
 (`null` or `[]` when empty). Adding a key, removing one or changing a value set is a contract
 change. Additive changes (a new enum value) raise the minor version; anything else raises the
-major version. The skip reason `local-install` (§4) was added by #97 within format 1.0 by the
-owner's ruling of 2026-11-05, before the release, as `reference` for `nested-moving-reference`
-(below) and the `registry-quarantined` label (§10.6) were.
+major version. The skip reason `local-install` (§4) was added by #97 while the format was
+still 1.0, by the owner's ruling of 2026-11-05, before the release, as `reference` for
+`nested-moving-reference` (below) and the `registry-quarantined` label (§10.6) were.
+
+**Format 1.1** (#392, owner's ruling of 2026-11-26) adds one value to the skip `reason` set, the
+in-scope `awaiting-confirmation` (§4), and changes nothing else: every key, every other value
+and the exit codes are as in 1.0. A reader that knows 1.0 still reads an unknown in-scope reason
+as an unfinished check (exit 2); a 1.1 reader can tell a passing preview from a failed check:
+exit 2, no violation, at least one in-scope skip, and every in-scope skip `awaiting-confirmation`.
 
 | Object | Keys |
 |---|---|
-| result | `format_version` ("1.0"), `tool`, `command` (`check`, `protect`, `install`, `pin`), `exit_code`, `summary`, `findings`, `checked`, `skipped`, `overrides` |
+| result | `format_version` ("1.1"), `tool`, `command` (`check`, `protect`, `install`, `pin`), `exit_code`, `summary`, `findings`, `checked`, `skipped`, `overrides` |
 | tool | `name` ("ssc-guardian"), `version` (PEP 440), `commit` (40-hex or null) |
 | summary | `violations`, `warnings`, `notices`, `checked`, `skipped_in_scope`, `skipped_out_of_scope` (integers) |
 | finding | `id`, `rule`, `level`, `ecosystem`, `place` (path), `item`, `version`, `evidence` (advisory IDs), `labels`, `options`, `malformed_field` (`place`, `item`, `version`, `evidence`, `via` or null), `via` (the outer Actions a nested finding was reached through, outermost first, each an `action-step`, `ACTION@REF`; `[]` otherwise) |
@@ -468,7 +484,11 @@ These go beyond, or settle details left open in, the plan text. The owner ruled 
   an ID is refused (exit 2, §3).
 - **D15 Confirmation. Approved as proposed** (§2): declined or impossible gives exit 2 with
   nothing written; `--yes` still prints the change, to stderr; the question goes to stderr.
-  **Note for #3, #5, #6 and #9**, whose commands write.
+  **Note for #3, #5, #6 and #9**, whose commands write. **Note for #392** (owner, 2026-11-26):
+  the skip that carries the exit 2 of `install`, `pin` and `protect` is `awaiting-confirmation`,
+  not `check-error` (§4, format 1.1); text output lists it under `Awaiting confirmation:` and,
+  when every in-scope skip is that one, ends `exit 2: every check passed; nothing written until
+  confirmed.` `acknowledge` and `override add` keep `check-error` until #338 (v1.1).
 - **D16 Plug-in protocol gaps. Approved.** `write_cooldown(setting)` writes an installer's
   cooldown for `protect` (the setting carries its place), and `InstallPlan.also_writes` names
   every file outside the target that `apply` writes, such as `pin`'s lock file (§7).
@@ -807,7 +827,8 @@ Rulings on the review of the first implementation (2026-11-03):
   - **The row.** Each use of the waiver is one out-of-scope `local-install` skip, so it is never
     silent. `place` is the package folder; the text-only detail is `<name> <version>: editable
     install from <folder>; upload age not checked` (`local install from` when not editable),
-    with `<folder>` the project folder, symlinks resolved. `format_version` stays "1.0".
+    with `<folder>` the project folder, symlinks resolved. `format_version` stayed "1.0" (it
+    became "1.1" with #392, for another reason).
   - **The four steps.** (1) `direct_url.json` is PEP 610 data with `dir_info` and a `url` that is
     `file://` with an empty or `localhost` host, an absolute path and no query or fragment.
     (2) The path, after `realpath`, is a folder. (3) That folder is not an environment prefix

@@ -543,6 +543,24 @@ def test_pin_without_terminal_or_yes_prints_the_plan_and_exits_2(repo: Path, ser
     assert _files(repo) == before and workflow.read_text() == CI and not (repo / LOCK_FILE).exists()
 
 
+def test_pin_preview_awaits_confirmation(repo: Path, server: str) -> None:
+    # #392: pin --json without --yes and with no terminal passed every check and showed its
+    # change, so its one in-scope skip is awaiting-confirmation, never check-error; exit 2 stays.
+    _Answer.routes = github_routes(tags={"v4.2.2": NEW, "v4": NEW}, activity=[push(NEW, "2024-10-23T14:46:00Z")])
+    before = _files(repo)
+    with refuses("pin.not-confirmed"):
+        code, doc, err = _pin(repo, server, "actions/checkout@v4.2.2", yes=False)
+    assert code == doc["exit_code"] == 2
+    assert [f for f in doc["findings"] if f["level"] == "violation"] == []
+    in_scope = [s for s in doc["skipped"] if s["in_scope"]]
+    assert in_scope == [
+        {"ecosystem": "github-actions", "in_scope": True, "place": str(repo), "reason": "awaiting-confirmation"}
+    ]
+    assert "check-error" not in json.dumps(doc)
+    assert err.endswith(NOT_CONFIRMED)
+    assert _files(repo) == before and not (repo / LOCK_FILE).exists()
+
+
 def test_output_is_idempotent_on_re_run(repo: Path, server: str) -> None:
     # Two runs show the same change; what is shown is what is written; a third writes nothing.
     _Answer.routes = github_routes(tags={"v4.2.2": NEW, "v4": NEW}, activity=[push(NEW, "2024-10-23T14:46:00Z")])

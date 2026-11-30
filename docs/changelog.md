@@ -3,6 +3,69 @@
 What changed in each release of Software Supply Chain Guardian (`ssc-guardian`), for the people
 who use it. The newest release comes first.
 
+## 1.0.2 (2026-11-29)
+
+### Fixed
+
+- `check` now works inside Claude Code's sandbox. Claude Code's sandbox proxy drops the end of a
+  response body when the server closes the connection
+  ([anthropics/claude-code#112309](https://github.com/anthropics/claude-code/issues/112309)).
+  Guardian 1.0.1 asked every server to close the connection, so inside the sandbox every feed
+  failed: `check` exited 2 with a `feed-failure` skip and the message "not JSON". Guardian 1.0.2
+  works around the fault: it asks each server to keep the connection open, and the proxy then
+  delivers the whole body.
+- Guardian now refuses a response body that a length check shows was cut short: a body shorter
+  than its Content-Length, or a chunked body that ends early. It reports
+  "`<host>` sent a body cut short: got `<n>` of `<m>` bytes" (or "got `<n>` bytes" for a chunked
+  body), and never parses that body as JSON or compares it with a SHA-256. Requests to OSV, PyPI,
+  and CISA retry it as they retry a connection failure, within the same 2 retries and 60
+  seconds; a GitHub request does not retry.
+  If the body is still cut short, the request fails, and Guardian reports what it could not read
+  as unknown, not safe. So Guardian now reports its own pip wheel, cut short on the way, as cut
+  short, not as a SHA-256 mismatch. Guardian cannot check a body with neither a Content-Length
+  nor chunked encoding for a cut; for such a body, the JSON parse or the wheel's SHA-256 check
+  stays the only guard, as in 1.0.1.
+
+### Changed
+
+- **For JSON readers:** `format_version` is now "1.1". When `install`, `pin`, or `protect` shows
+  a change and writes nothing because no one confirmed it, the report now lists the new in-scope
+  skip `awaiting-confirmation`; 1.0.1 listed `check-error` ("the check failed"). Format 1.1 adds
+  only that value to the skip `reason` set: no key, other value, or exit code changes, and such a
+  run still exits 2. A reader of format 1.0 that treats every in-scope skip as unknown stays
+  safe.
+- **For JSON readers:** a dry run (a run of `install`, `pin`, or `protect` that shows its change
+  and writes nothing) passed every check when it exits 2, has no finding with
+  `"level": "violation"`, lists at least one skip with `"in_scope": true`, and has
+  `"reason": "awaiting-confirmation"` on every such skip. Run the same command again with
+  `--yes`, or answer yes at the terminal, to write the change. Any other in-scope reason beside
+  it, such as `check-error`, still means Guardian could not check that part.
+- Text output lists the new skip under its own heading, `Awaiting confirmation:`, never under
+  `Skipped (unknown, not safe):`. When it is the only in-scope skip, the last line reads
+  `exit 2: every check passed; nothing written until confirmed.` in place of
+  `exit 2: a check could not finish. Skipped is unknown, not safe.` `acknowledge` and
+  `override add` keep `check-error` when someone declines them at the terminal.
+
+### Documentation
+
+- The README, SECURITY.md, CONTRIBUTING.md, and the project site now describe Guardian as a
+  reference implementation suitable for development work, not production.
+- The README and the project site now open with a drawing of the 2026 supply chain attacks on Trivy,
+  litellm, telnyx, lightning, and durabletask, a sourced account of each, what stopped them (a pin
+  to a full commit SHA and a 21-day cooldown), answers to two questions about cooldowns, and a link
+  to the author's article *Twenty-One Days and a Commit Hash*.
+- [reference.md](reference.md) gains "Reading a dry run", and its exit codes, skip reasons, and
+  versioning cover `awaiting-confirmation` and format 1.1. The README's exit codes name the new
+  skip.
+- [agent-instructions.md](agent-instructions.md) tells an agent how to read a dry run whose
+  checks passed. It also says that standard output that does not parse as JSON, or whose
+  `exit_code` differs from the process exit code, comes from an unfinished run: treat it as
+  exit 2.
+- The README's and the project site's March 2025 attack example follows its sources: the moved
+  `reviewdog/action-setup` tag likely exposed a token, and the attackers then moved the tags of
+  `tj-actions/changed-files`. The site and the repository have carried this correction since
+  2026-11-24, between releases; 1.0.2 is the first release to include it.
+
 ## 1.0.1 (2026-11-19)
 
 ### Fixed

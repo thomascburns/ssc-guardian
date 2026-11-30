@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -32,11 +33,14 @@ from ssc_guardian.findings import (
     Collector,
     Ecosystem,
     ExitCode,
+    Finding,
     IncompleteCheckError,
     Installer,
+    Level,
     OverrideCategory,
     Result,
     Rule,
+    Skip,
     SkipReason,
     Verb,
 )
@@ -44,9 +48,12 @@ from ssc_guardian.grammars import Field, check
 from ssc_guardian.lockfile import LOCK_FILE
 from ssc_guardian.overrides import Override, parse_overrides
 from ssc_guardian.plugins import pip, uv
+from ssc_guardian.render import ToolInfo, to_json, to_text
 from ssc_guardian.settings import ConfigFileError, FileKind, MalformedEntryError
 from tests.refusal_sites import refuses
 from tests.unit import test_install as installs
+from tests.unit import test_overrides as override_tests
+from tests.unit import test_publisher as publishers
 from tests.unit.test_discovery import fake_mac
 from tests.unit.test_nested_and_advisories import NODE_ACTION, TODAY, GitHub, make_repo, sha
 from tests.unit.test_pinning import NEW, FakeGitHub, _Person, github_routes, push, run_pin
@@ -617,6 +624,101 @@ def test_declined_confirmation_writes_nothing(
     assert _files(tmp_path) == before
 
 
+# --- a declined protect says the change awaits confirmation (#392) ---------------------------
+
+TOOL = ToolInfo("1.0.0")
+AWAITING_FOOTER = "exit 2: every check passed; nothing written until confirmed."
+FAILED_FOOTER = "exit 2: a check could not finish. Skipped is unknown, not safe."
+
+
+def _reasons(result: Result) -> list[tuple[str, str | None, bool]]:
+    return [(skip.reason.value, skip.place, skip.in_scope) for skip in result.skipped]
+
+
+def test_protect_preview_awaits_confirmation(tmp_path: Path) -> None:
+    # protect without --yes and with no terminal: every check passed and the change was shown,
+    # so its one in-scope skip is awaiting-confirmation, never check-error; nothing written.
+    _config(tmp_path)
+    _venv(tmp_path, "app", "26.2.1")
+    before = _files(tmp_path)
+    with refuses("protect.not-confirmed"):
+        result, err = _protect(tmp_path, yes=False)
+    assert result.exit_code is ExitCode.INCOMPLETE and not result.findings
+    assert _reasons(result) == [("awaiting-confirmation", None, True)]
+    assert json.loads(to_json(result, TOOL))["skipped"] == [
+        {"ecosystem": "pypi", "in_scope": True, "place": None, "reason": "awaiting-confirmation"}
+    ]
+    assert to_text(result, TOOL).endswith(f", {AWAITING_FOOTER}\n")
+    assert f"ssc-guardian: {PROCEED}\n" in err
+    assert _files(tmp_path) == before
+
+
+def test_declined_protect_beside_an_empty_path_keeps_both_reasons(tmp_path: Path) -> None:
+    # Edge case: a named path with no Python is a real unfinished check, so it keeps check-error
+    # beside the awaiting-confirmation skip, and the footer stays the old one: exit 2.
+    _config(tmp_path)
+    _venv(tmp_path, "app", "26.2.1")
+    empty = tmp_path / "home" / "empty"
+    empty.mkdir()
+    named = (os.path.realpath(tmp_path / "home" / "projects"), os.path.realpath(empty))
+    before = _files(tmp_path)
+    with refuses("protect.empty-path"), refuses("protect.not-confirmed"):
+        result, _ = _protect(tmp_path, yes=False, paths=named)
+    assert result.exit_code is ExitCode.INCOMPLETE
+    assert _reasons(result) == [
+        ("check-error", os.path.realpath(empty), True),
+        ("awaiting-confirmation", None, True),
+    ]
+    text = to_text(result, TOOL)
+    assert text.endswith(f", {FAILED_FOOTER}\n") and AWAITING_FOOTER not in text
+    assert "Awaiting confirmation:" in text and "Skipped (unknown, not safe):" in text
+    assert _files(tmp_path) == before
+
+
+def test_declined_protect_beside_an_unprotected_installation_exits_1(tmp_path: Path) -> None:
+    # An old pip cannot be protected (a violation) while another installation could: the change
+    # is shown and declined, the skip is still listed, and 1 wins over 2.
+    _config(tmp_path)
+    old = _venv(tmp_path, "old", "25.3")
+    _venv(tmp_path, "app", "26.2.1")
+    before = _files(tmp_path)
+    with refuses("protect.not-confirmed"):
+        result, _ = _protect(tmp_path, yes=False)
+    assert result.exit_code is ExitCode.VIOLATION
+    assert [(f.rule, f.place) for f in result.findings] == [(Rule.UNPROTECTED, str(old))]
+    assert _reasons(result) == [("awaiting-confirmation", None, True)]
+    assert to_text(result, TOOL).endswith(", exit 1: at least one violation.\n")
+    assert _files(tmp_path) == before
+
+
+def test_acknowledge_and_override_add_still_report_check_error(tmp_path: Path) -> None:
+    # Negative control for the accepted limit (#338, v1.1): the person-only commands refuse --json
+    # and keep check-error, with the old footer, when declined at a terminal.
+    github = GitHub()
+    github.publisher(publishers.NEW, publishers.NEW_ID, created=publishers.created(10))
+    root = make_repo(tmp_path, f"{publishers.NEW}@v1")
+    with refuses("acknowledge.not-confirmed"):
+        outcome, said = publishers.acknowledge(root, github, answer="n\n")
+    assert outcome.exit_code is ExitCode.INCOMPLETE and "not confirmed; nothing written" in said
+    assert [skip.reason for skip in outcome.skipped] == [SkipReason.CHECK_ERROR]
+    assert to_text(outcome, TOOL).endswith(f", {FAILED_FOOTER}\n")
+    out, err = io.StringIO(), io.StringIO()
+    handler = OverrideAdd(
+        stdin=override_tests._Terminal("".join(a + "\n" for a in [*override_tests.PYPI_ANSWERS[:-1], "n"])),
+        stderr=err,
+        cwd=str(tmp_path / "repo"),
+        home=str(tmp_path / "home"),
+        today=override_tests.TODAY,
+        kev_lookup=lambda reference: False,
+    )
+    with refuses("override_add.declined"), refuses("override_add.stopped"):
+        code = main(["override", "add"], handlers={Verb.OVERRIDE_ADD: handler}, stdout=out, stderr=io.StringIO())
+    assert code == 2 and "declined; nothing written" in err.getvalue()
+    text = out.getvalue()
+    assert "the check failed (declined) [in scope]" in text and text.endswith(f", {FAILED_FOOTER}\n")
+    assert "awaiting" not in text.lower()
+
+
 def test_file_changed_while_confirming_writes_nothing(tmp_path: Path) -> None:
     root, ci = _pin_repo(tmp_path, STEPS + "      - uses: actions/checkout@v4\n")
     other = root / ".github" / "workflows" / "other.yml"
@@ -748,6 +850,126 @@ def test_cli_failures_exit_two_and_name_the_failure(monkeypatch: pytest.MonkeyPa
         code, out, err = _cli(["check"])
     assert (code, out) == (2, "")
     assert err == "ssc-guardian: internal error (PermissionError); nothing was checked or written.\n"
+
+
+# #397: the JSON's exit_code is the code main returns, and exit 2 never comes with a violation.
+# Each shape: (a violation in the result, the in-scope skips beside it, the exit code it gives).
+_SHAPE_VENV = "/Users/me/app/.venv"
+_SHAPE_ARGV = ["install", "--venv", _SHAPE_VENV, "requests", "--json"]
+_SHAPES: dict[str, tuple[bool, tuple[SkipReason, ...], int]] = {
+    "violation": (True, (), 1),
+    "violation-and-awaiting-confirmation": (True, (SkipReason.AWAITING_CONFIRMATION,), 1),
+    "violation-and-check-error": (True, (SkipReason.CHECK_ERROR,), 1),
+    "in-scope-skips-only": (False, (SkipReason.CHECK_ERROR, SkipReason.AWAITING_CONFIRMATION), 2),
+    "awaiting-confirmation": (False, (SkipReason.AWAITING_CONFIRMATION,), 2),
+    "clean": (False, (), 0),
+}
+
+
+def _shaped(violation: bool, reasons: tuple[SkipReason, ...]) -> Handler:
+    """An ``install`` handler whose result holds ``violation`` and one in-scope skip per reason."""
+
+    def handler(request: Request) -> Result:
+        found = (Finding(Rule.COOLDOWN, Ecosystem.PYPI, _SHAPE_VENV, "requests", "2.32.4"),) if violation else ()
+        return Result(
+            Verb.INSTALL,
+            findings=found,
+            checked=(Checked(Ecosystem.PYPI, _SHAPE_VENV),),
+            skipped=tuple(Skip(Ecosystem.PYPI, _SHAPE_VENV, reason) for reason in reasons),
+        )
+
+    return handler
+
+
+def _violations(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    return [f for f in doc["findings"] if f["level"] == "violation"]
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_json_exit_code_equals_process_exit_code(shape: str) -> None:
+    violation, reasons, wanted = _SHAPES[shape]
+    code, out, _ = _cli(_SHAPE_ARGV, handlers={Verb.INSTALL: _shaped(violation, reasons)})
+    doc = json.loads(out)
+    assert code == doc["exit_code"] == wanted
+    assert len(_violations(doc)) == doc["summary"]["violations"] == int(violation)
+    if code == 2:
+        assert doc["summary"]["violations"] == 0 and _violations(doc) == []
+
+
+def test_violation_never_exits_two() -> None:
+    # Negative: a violation beside any in-scope skip, or beside all of them at once, is exit 1.
+    in_scope = tuple(reason for reason in SkipReason if reason.in_scope)
+    assert SkipReason.AWAITING_CONFIRMATION in in_scope and SkipReason.CHECK_ERROR in in_scope
+    for reasons in (*((reason,) for reason in in_scope), in_scope):
+        code, out, _ = _cli(_SHAPE_ARGV, handlers={Verb.INSTALL: _shaped(True, reasons)})
+        assert code == json.loads(out)["exit_code"] == 1, reasons
+    assert Rule.COOLDOWN.level is Level.VIOLATION  # the stub's finding is a violation
+
+
+class _FlushFails(io.StringIO):
+    """Takes every write, then cannot flush: the JSON was written, the run did not finish."""
+
+    failing = True
+
+    def flush(self) -> None:
+        if self.failing:
+            raise OSError("flush")
+
+
+def test_json_written_then_flush_fails_exits_two() -> None:
+    # Error path: today's behaviour, as docs/reference.md and docs/contracts.md describe it.
+    out_stream, err_stream = _FlushFails(), io.StringIO()
+    with refuses("cli.output-not-written"):
+        code = main(
+            _SHAPE_ARGV,
+            handlers={Verb.INSTALL: _shaped(True, ())},
+            stdout=out_stream,
+            stderr=err_stream,
+            environ={},
+        )
+    out_stream.failing = False
+    assert code == 2
+    assert err_stream.getvalue() == "ssc-guardian: could not write output (OSError).\n"
+    written = out_stream.getvalue()
+    doc = json.loads(written)
+    assert doc["exit_code"] == 1 and len(_violations(doc)) == doc["summary"]["violations"] == 1
+    assert written.endswith("}\n")  # the whole JSON, newline included, was written
+
+
+class _LosesLastCharacter(io.StringIO):
+    """Keeps all of a write but its last character, then fails: a cut-off write, in memory."""
+
+    def write(self, text: str) -> int:
+        super().write(text[:-1])
+        raise OSError("write")
+
+
+def test_json_written_without_trailing_newline_exits_two() -> None:
+    # Edge case through main's own write: only the trailing newline is lost, so the JSON still
+    # parses and still says 1, yet the run did not finish (exit 2) and its violation is a refusal.
+    out_stream, err_stream = _LosesLastCharacter(), io.StringIO()
+    with refuses("cli.output-not-written"):
+        code = main(
+            _SHAPE_ARGV,
+            handlers={Verb.INSTALL: _shaped(True, ())},
+            stdout=out_stream,
+            stderr=err_stream,
+            environ={},
+        )
+    assert code == 2
+    assert err_stream.getvalue() == "ssc-guardian: could not write output (OSError).\n"
+    written = out_stream.getvalue()
+    assert written.endswith("}") and not written.endswith("\n")
+    doc = json.loads(written)
+    assert doc["exit_code"] == 1 and len(_violations(doc)) == doc["summary"]["violations"] == 1
+
+
+def test_same_result_is_idempotent_on_re_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    handlers = {Verb.INSTALL: _shaped(True, (SkipReason.AWAITING_CONFIRMATION,))}
+    first, second = (_cli(_SHAPE_ARGV, handlers=handlers) for _ in range(2))
+    assert first == second and first[0] == 1
+    assert list(tmp_path.iterdir()) == []  # nothing left behind
 
 
 def test_a_handler_that_fails_or_is_not_built_is_incomplete() -> None:

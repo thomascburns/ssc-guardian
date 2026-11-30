@@ -10,7 +10,9 @@ redirect rules are exercised unchanged.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import re
 import threading
 import urllib.parse
 import urllib.request
@@ -22,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from ssc_guardian import net
 from ssc_guardian.feeds import github_advisories
 from ssc_guardian.feeds.kev import CATALOG_URL, Kev
 from ssc_guardian.findings import Collector, Ecosystem, Verb
@@ -92,7 +95,10 @@ class _Answer(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(self._delivered(data))
+
+    def _delivered(self, data: bytes) -> bytes:
+        return data
 
     def log_message(self, format: str, *args: object) -> None:  # keep test output quiet
         return None
@@ -102,10 +108,29 @@ class _Answer(BaseHTTPRequestHandler):
 # keep the naming rules.
 _Handler = type("_Handler", (_Answer,), {"do_GET": _Answer._answer, "do_POST": _Answer._answer})
 
+CUT_BYTES = 7  # dropped from the end of each body by the server that cuts on close
 
-@pytest.fixture
-def server() -> Iterator[tuple[str, list[tuple[str, str, str | None]]]]:
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+
+class _CutOnClose(_Answer):
+    """Answers as Claude Code's sandbox proxy relays: when the client asks for
+    ``Connection: close``, the end of the body is dropped, though Content-Length promises all of
+    it, and the connection closes. A client that keeps the connection open gets the whole body."""
+
+    protocol_version = "HTTP/1.1"
+    asked: list[str | None] = []
+
+    def _delivered(self, data: bytes) -> bytes:
+        connection = self.headers.get("Connection")
+        self.asked.append(connection)
+        return data[:-CUT_BYTES] if (connection or "").lower() == "close" else data
+
+
+_CuttingHandler = type("_CuttingHandler", (_CutOnClose,), {"do_GET": _Answer._answer, "do_POST": _Answer._answer})
+
+
+@contextlib.contextmanager
+def _serving(handler: type[BaseHTTPRequestHandler]) -> Iterator[tuple[str, list[tuple[str, str, str | None]]]]:
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     _Answer.seen = []
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -114,6 +139,12 @@ def server() -> Iterator[tuple[str, list[tuple[str, str, str | None]]]]:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.fixture
+def server() -> Iterator[tuple[str, list[tuple[str, str, str | None]]]]:
+    with _serving(_Handler) as served:
+        yield served
 
 
 def _local(base: str) -> Any:
@@ -191,3 +222,26 @@ def test_gh_token_reaches_only_github(tmp_path: Path, server: tuple[str, list[tu
     assert authorized and {host for host, _ in authorized} == {"api.github.com"}
     assert all(auth == f"Bearer {gh_secret}" for _, auth in authorized)
     assert {path.split("/")[1] for _, path, _ in seen} > {"api.github.com"}  # other hosts were asked too
+
+
+def test_feeds_read_whole_bodies_from_a_server_that_cuts_on_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    _CutOnClose.asked = []
+    with _serving(_CuttingHandler) as (base, seen):
+        result = json.loads(_run(base))
+        # Every request asked to keep the connection open, so every body arrived whole.
+        assert len(_CutOnClose.asked) == len(seen) > 0
+        assert set(_CutOnClose.asked) == {"keep-alive"}
+
+        # Control: urllib's own connection asks to close, and this server then cuts the body;
+        # the length check refuses it.
+        monkeypatch.setattr(net, "_OPENER", urllib.request.build_opener(urllib.request.ProxyHandler({})))
+        path = "/pypi.org/simple/urllib3/"
+        whole = len(json.dumps(ROUTES[path][1]).encode())
+        said = f"127.0.0.1 sent a body cut short: got {whole - CUT_BYTES} of {whole} bytes"
+        with pytest.raises(net.BodyCutShortError, match=re.escape(said)):
+            urllib_transport(urllib.request.Request(base + path), 5.0, 1_000_000)
+        assert _CutOnClose.asked[-1] == "close"
+
+    assert result["exit_code"] == 1
+    assert result["skipped"] == []
+    assert [f["item"] for f in result["findings"]] == ["requests"]

@@ -138,6 +138,35 @@ def test_no_default_scope_reason() -> None:
     assert not hasattr(SkipReason, "DEFAULT_SCOPE")
 
 
+def test_awaiting_confirmation_is_in_scope() -> None:
+    # #392: a change shown and not confirmed is in scope, so alone it gives exit 2 (D15), never
+    # 0; a violation beside it still wins (1 over 2).
+    reason = SkipReason("awaiting-confirmation")
+    assert reason is SkipReason.AWAITING_CONFIRMATION and reason.in_scope
+    alone = Result(Verb.INSTALL, skipped=(Skip(Ecosystem.PYPI, None, reason),))
+    assert alone.exit_code is ExitCode.INCOMPLETE
+    assert (alone.summary.skipped_in_scope, alone.summary.skipped_out_of_scope) == (1, 0)
+    beside = Result(Verb.PROTECT, findings=(_violation(),), skipped=alone.skipped)
+    assert beside.exit_code is ExitCode.VIOLATION
+
+
+def test_incomplete_check_error_refuses_awaiting_confirmation() -> None:
+    # #392, error path: no check fails "awaiting confirmation", so a check cannot raise it; only
+    # the three commands that showed their change build the skip.
+    for detail in (None, "x"):
+        with pytest.raises(ValueError, match="awaiting-confirmation is no failure"):
+            IncompleteCheckError(SkipReason.AWAITING_CONFIRMATION, detail=detail)
+    collector = Collector(Verb.CHECK)
+    with collector.check(Ecosystem.PYPI, VENV):
+        IncompleteCheckError(SkipReason.AWAITING_CONFIRMATION)
+    # The refused construction is itself a failed check: it reads as check-error, never awaiting.
+    (skip,) = collector.result().skipped
+    assert (skip.reason, skip.detail) == (SkipReason.CHECK_ERROR, "ValueError")
+    # Every other in-scope reason is still accepted.
+    for other in (r for r in SkipReason if r.in_scope and r is not SkipReason.AWAITING_CONFIRMATION):
+        assert IncompleteCheckError(other).reason is other
+
+
 @pytest.mark.parametrize("reason", [r for r in SkipReason if not r.in_scope])
 def test_a_failure_cannot_be_reported_out_of_scope(reason: SkipReason) -> None:
     with pytest.raises(ValueError, match="out-of-scope"):

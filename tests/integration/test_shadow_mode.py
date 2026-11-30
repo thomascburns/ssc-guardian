@@ -153,7 +153,7 @@ def test_shadow_mode_never_blocks_a_commit(tmp_path: Path, outcome: Outcome) -> 
     assert unread == SENTINEL
     doc = json.loads(proc.stdout)
     assert set(doc) == RESULT_KEYS
-    assert doc["format_version"] == "1.0"
+    assert doc["format_version"] == "1.1"
     assert doc["exit_code"] == proc.returncode
     assert {f["rule"] for f in doc["findings"]} == outcome.rules
     assert {s["reason"] for s in doc["skipped"] if s["in_scope"]} == outcome.skips
@@ -260,7 +260,7 @@ def test_shadow_mode_checks_only_the_repository_venv(
 
     assert exit_code == doc["exit_code"] == code
     assert set(doc) == RESULT_KEYS
-    assert doc["format_version"] == "1.0"
+    assert doc["format_version"] == "1.1"
     places = [c["place"] for c in doc["checked"]] + [f["place"] for f in doc["findings"]]
     assert doc["checked"] != []
     assert all(place == venv_a or place.startswith(venv_a + "/") for place in places)

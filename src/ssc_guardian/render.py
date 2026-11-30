@@ -49,7 +49,7 @@ from ssc_guardian.findings import (
 )
 from ssc_guardian.grammars import Field, check, path_problem
 
-FORMAT_VERSION = "1.0"
+FORMAT_VERSION = "1.1"  # 1.1 added the skip reason awaiting-confirmation (#392)
 
 # Every JSON object's exact key set. A key added or removed is a contract change.
 CONTRACT: Mapping[str, frozenset[str]] = {
@@ -231,6 +231,7 @@ _SKIP_TEXT = {
     SkipReason.DEFAULT_BRANCH_UNREADABLE: "the default branch's settings could not be read",
     SkipReason.CHECK_ERROR: "the check failed",
     SkipReason.NOT_AVAILABLE: "this check is not available in this build",
+    SkipReason.AWAITING_CONFIRMATION: "the change was shown and not confirmed; nothing written",
     SkipReason.FILTERED: "excluded by the scope or a filter",
     SkipReason.LATER_RELEASE: "not covered until a later release",
     SkipReason.DEEPER_THAN_ONE_LEVEL: "not checked: deeper than one level",
@@ -242,6 +243,25 @@ _EXIT_TEXT = {
     ExitCode.VIOLATION: "exit 1: at least one violation.",
     ExitCode.INCOMPLETE: "exit 2: a check could not finish. Skipped is unknown, not safe.",
 }
+
+# The exit-2 footer when no check failed: every in-scope skip is ``awaiting-confirmation`` (#392).
+AWAITING_CONFIRMATION_TEXT = "exit 2: every check passed; nothing written until confirmed."
+
+
+def awaits_confirmation_only(result: Result) -> bool:
+    """Exit 2, at least one in-scope skip, and every in-scope skip ``awaiting-confirmation``: every
+    check finished and passed, and nothing was written for want of a confirmation (#392). Any other
+    in-scope skip beside it keeps its own meaning, so the answer is then no."""
+    in_scope = [skip for skip in result.skipped if skip.in_scope]
+    return (
+        result.exit_code is ExitCode.INCOMPLETE
+        and bool(in_scope)
+        and all(skip.reason is SkipReason.AWAITING_CONFIRMATION for skip in in_scope)
+    )
+
+
+def _footer(result: Result) -> str:
+    return AWAITING_CONFIRMATION_TEXT if awaits_confirmation_only(result) else _EXIT_TEXT[result.exit_code]
 
 
 def _join(*values: object) -> str:
@@ -335,12 +355,16 @@ def to_text(result: Result, tool: ToolInfo, *, color: bool = False) -> str:
         lines += ["", *_finding_text(finding, result.command, color)]
     if result.checked:
         lines += ["", "Checked:"] + [f"  {_place_text(c)}" for c in result.checked]
-    if result.skipped:
-        lines += ["", "Skipped (unknown, not safe):"]
-        for skip in result.skipped:
-            scope = "in scope" if skip.in_scope else "out of scope"
-            detail = f" ({strip_controls(skip.detail)})" if skip.detail else ""
-            lines.append(f"  {_place_text(skip)}: {_SKIP_TEXT[skip.reason]}{detail} [{scope}]")
+    # A change awaiting confirmation is no unknown area: it has a heading of its own (#392).
+    awaiting = [skip for skip in result.skipped if skip.reason is SkipReason.AWAITING_CONFIRMATION]
+    skipped = [skip for skip in result.skipped if skip.reason is not SkipReason.AWAITING_CONFIRMATION]
+    for title, skips in (("Awaiting confirmation:", awaiting), ("Skipped (unknown, not safe):", skipped)):
+        if skips:
+            lines += ["", title]
+            for skip in skips:
+                scope = "in scope" if skip.in_scope else "out of scope"
+                detail = f" ({strip_controls(skip.detail)})" if skip.detail else ""
+                lines.append(f"  {_place_text(skip)}: {_SKIP_TEXT[skip.reason]}{detail} [{scope}]")
     overrides = (("Overrides applied:", result.overrides_applied), ("Overrides expired:", result.overrides_expired))
     for title, records in overrides:
         if records:
@@ -348,7 +372,7 @@ def to_text(result: Result, tool: ToolInfo, *, color: bool = False) -> str:
             for record in records:
                 lines += _override_text(record)
     commit = f" ({tool.commit})" if tool.commit else ""
-    lines += ["", f"{TOOL_NAME} {tool.version}{commit}, {_EXIT_TEXT[result.exit_code]}"]
+    lines += ["", f"{TOOL_NAME} {tool.version}{commit}, {_footer(result)}"]
     _rendered(result)
     return "\n".join(lines) + "\n"
 

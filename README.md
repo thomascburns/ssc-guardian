@@ -2,12 +2,45 @@
 
 [![Tests](https://github.com/thomascburns/ssc-guardian/actions/workflows/tests.yml/badge.svg)](https://github.com/thomascburns/ssc-guardian/actions/workflows/tests.yml)
 
+![A hand-drawn castle labeled "Your package manager", with a sign reading "Auto-update: on". A
+Trojan horse labeled "trivy v0.69.4" rolls to its gate while a figure says "Relax, it's just a
+security scanner." Catapults lob crates labeled litellm 1.82.8, durabletask 1.4.1, telnyx 4.87.2,
+and lightning 2.6.3 over the walls. The author's name and the project's web address sit in the
+corner.](docs/ssc-mitigation.png)
+
+In March 2026, attackers published a poisoned release of the security scanner Trivy, v0.69.4, and
+force-pushed 76 of the 77 version tags of its GitHub Action, trivy-action, to their own code
+(CVE-2026-33634: [Trivy's advisory][trivy-advisory],
+[NIST record](https://nvd.nist.gov/vuln/detail/CVE-2026-33634)). LiteLLM's build ran Trivy
+unpinned; with a PyPI token taken from that build, the attackers uploaded poisoned litellm 1.82.7
+and 1.82.8 on 2026-03-24
+([LiteLLM's account](https://docs.litellm.ai/blog/security-townhall-updates),
+[PyPI's incident report](https://blog.pypi.org/posts/2026-04-02-incident-report-litellm-telnyx-supply-chain-attack/)),
+and poisoned versions of telnyx
+(2026-03-27, [GitHub advisory](https://github.com/advisories/GHSA-955r-262c-33jc)), lightning
+(2026-04-30, [OSV record](https://osv.dev/vulnerability/MAL-2026-3201),
+[Lightning AI's advisory](https://github.com/advisories/GHSA-w37p-236h-pfx3)), and durabletask
+(2026-05-19, [OSV record](https://osv.dev/vulnerability/MAL-2026-4174),
+[PyPA advisory](https://osv.dev/vulnerability/PYSEC-2026-207)) followed. A workflow that pinned
+trivy-action to a full commit SHA from after 2025-04-09 kept running the code its team had
+reviewed ([Trivy's advisory][trivy-advisory]), and a 21-day cooldown, a waiting period before a
+new release may be installed, outlasted every one of those PyPI versions: PyPI or the maintainers
+pulled each within 12 days, and three of the four packages on the day of upload.
+
+[trivy-advisory]: https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23
+
+The author tells the story behind Guardian in
+[*Twenty-One Days and a Commit Hash*](https://www.linkedin.com/pulse/twenty-one-days-commit-hash-how-upgrade-safely-after-thomas-ncrwc).
+
 Guardian protects a developer's Mac and the developer's GitHub repositories from poisoned
 updates. It holds new releases for a waiting period (a cooldown), checks threat feeds and known
-vulnerabilities, pins GitHub Actions to verified commits, and explains every decision.
+vulnerabilities, pins GitHub Actions to verified commits, and explains every decision. Freezing
+every package is no safer: old versions carry known flaws of their own, so Guardian also checks
+each version against known vulnerabilities.
 
-**This is a reference implementation (release `v1.0.1-reference`), not for production.** There
-is no support or stability promise. Read the [known limits](#known-limits) before relying on it.
+**This is a reference implementation (release `v1.0.2-reference`), suitable for development
+work, not production.** There is no support or stability promise. Read the
+[known limits](#known-limits) before relying on it.
 
 **Guardian runs entirely on your own machine.** It has no server, no account and no
 telemetry, and it sends nothing to its author. Its only network traffic is lookups to five
@@ -63,11 +96,11 @@ Guardian uses only Python's standard library: it has no outside dependencies.
 Download the wheel, verify it, then install that exact file:
 
 ```sh
-gh release download v1.0.1-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
-gh attestation verify ssc_guardian-1.0.1-py3-none-any.whl -R thomascburns/ssc-guardian \
+gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
+gh attestation verify ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian \
   --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.1-reference
-uv tool install ./ssc_guardian-1.0.1-py3-none-any.whl
+  --source-ref refs/tags/v1.0.2-reference
+uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl
 ```
 
 If your shell can't find `ssc-guardian`, run `uv tool update-shell` (it puts uv's tool folder,
@@ -174,7 +207,7 @@ the format and a full example):
     },
     …
   ],
-  "format_version": "1.0",
+  "format_version": "1.1",
   …
   "summary": {
     "checked": 1,
@@ -210,8 +243,10 @@ the format and a full example):
   is refused (exit 2).
 - **Output.** Text by default; JSON with `--json`. Both come from the same findings.
 - **Exit codes.** 0: every rule met in what was checked. 1: at least one violation. 2: a check
-  could not finish. Once a violation is known the result is 1, and the unfinished checks are
-  still listed. A failed check never gives 0.
+  could not finish, or `install`, `pin`, or `protect` showed a change you did not confirm (the
+  skip `awaiting-confirmation`: every check passed, and Guardian wrote nothing). Once a
+  violation is known the result is 1, and the unfinished checks are still listed. A failed check
+  never gives 0.
 - **Skipped is never clean.** Every report lists what it checked and what it skipped, and why.
 - **Show before write.** Every command that writes shows the change first and writes when you
   confirm. `--yes` confirms in advance for `install`, `protect` and `pin`. `acknowledge` and
@@ -338,11 +373,37 @@ How a repository uses Guardian is the adopter's choice. The documented patterns:
 - **The output formats and file formats:** [docs/reference.md](docs/reference.md), with
   [docs/contracts.md](docs/contracts.md) as the design record behind it.
 
+## Two questions readers asked about the cooldown
+
+### A fix for a critical flaw is younger than 21 days: what then?
+
+Guardian reports the flaw in the version you have as `known-vulnerability`, and the cooldown holds
+the fixed version back. To take the fix now, shorten the cooldown for that one package just long
+enough to install it. Say requests 2.32.4, the fix for CVE-2024-47081, is 3 days old: add
+`"pypi:requests" = { cooldown_days = 3 }` under `[rules]` in `~/.config/ssc-guardian/config.toml`,
+the only settings file that may hold a `pypi:` rule, run
+`ssc-guardian install --venv .venv requests==2.32.4`, then delete the entry at once. Every later
+release of requests waits the full 21 days again. Guardian still checks the fix against the malware
+feeds and known vulnerabilities. Until the fix is 21 days old, `check --envs` reports it as a
+`cooldown` violation (exit 1). A cooldown cannot be overridden, so a gate that runs `check --envs`
+blocks until then.
+
+### Does the Action cooldown hold back urgent fixes?
+
+No. It holds back `pin`, not your workflows. A commit that a workflow pins, and the lock file
+lists, is a `cooldown-wait` notice (exit 0) while it is inside its cooldown, and the notice gives
+the date it becomes eligible. To take an urgent fix at once, run `pin` on it, which records the
+young commit in the lock file, and point the workflow at that commit's SHA. To let `pin` rewrite
+the workflows sooner, shorten that Action's cooldown with a `[rules]` entry in the repository's
+`.ssc-guardian.toml`; a stricter value in `config.toml` still wins, and in CI Guardian reads the
+default branch's copy. A `[[start_date]]` entry can only make a commit's wait longer.
+
 ## Known limits
 
 ### Scope and platform
 
-- Reference implementation, not for production, no support or stability promise.
+- Reference implementation, suitable for development work, not production; no support or
+  stability promise.
 - macOS only, except that `check --repo` is supported on Linux too: the CI example in
   [docs/gate-snippet.md](docs/gate-snippet.md) runs it there.
 - GitHub Enterprise Server is untested.

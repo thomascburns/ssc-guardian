@@ -183,7 +183,7 @@ jobs:
         run: |
           wheel="$(ls ssc_guardian-*-py3-none-any.whl)"
           sha256="$(cut -d' ' -f1 <"$wheel.sha256")"
-          notes="Software Supply Chain Guardian $RELEASE_TAG: a reference implementation, not for production, with no support or stability promise.
+          notes="Software Supply Chain Guardian $RELEASE_TAG: a reference implementation, suitable for development work, not production. It has no support or stability promise.
 
           - Built by the release workflow from commit $GITHUB_SHA.
           - Wheel: $wheel

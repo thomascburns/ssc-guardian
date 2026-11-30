@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https://thomascburns.github.io/ssc-guardian/ssc-mitigation.png; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Software Supply Chain Guardian for Python and GitHub Actions</title>
 <meta name="description" content="ssc-guardian is an open-source command-line tool that detects Indicators of Compromise in Python packages and GitHub Actions and blocks the serious ones.">
@@ -91,6 +91,7 @@ code, .mono { font-family: var(--f-mono); font-size: 0.88em; }
 .intro { display: grid; gap: 16px; padding-block: 40px 4px; max-width: 74ch; }
 .intro h1 { font-size: clamp(2rem, 4.6vw, 3.2rem); }
 .intro .plain { font-size: 1.12rem; line-height: 1.65; color: var(--ink); }
+.intro img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); }
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 40px; align-items: center; padding-block: 40px 40px; }
 .hero .lede { display: grid; gap: 18px; }
 .hero .lede p { font-size: 1.1rem; color: var(--ink-2); max-width: 48ch; }
@@ -262,7 +263,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 22px; display: grid; ga
 
   <div class="mast">
     <span class="name">Software Supply Chain Guardian <span class="mono">ssc-guardian</span></span>
-    <span class="tag">v1.0.1-reference · <a href="https://github.com/thomascburns/ssc-guardian/tree/v1.0.1-reference">source on GitHub</a></span>
+    <span class="tag">v1.0.2-reference · <a href="https://github.com/thomascburns/ssc-guardian/tree/v1.0.2-reference">source on GitHub</a></span>
   </div>
 
   <div class="notice" role="note">
@@ -273,6 +274,9 @@ footer { border-top: 1px solid var(--rule); padding-top: 22px; display: grid; ga
   <div class="intro">
     <span class="eyebrow">For engineering leaders: a five-minute read</span>
     <h1>Mitigate software supply chain attacks on your workstation and in GitHub Actions.</h1>
+    <img src="ssc-mitigation.png" alt="A hand-drawn castle labeled &quot;Your package manager&quot;, with a sign reading &quot;Auto-update: on&quot;. A Trojan horse labeled &quot;trivy v0.69.4&quot; rolls to its gate while a figure says &quot;Relax, it's just a security scanner.&quot; Catapults lob crates labeled litellm 1.82.8, durabletask 1.4.1, telnyx 4.87.2, and lightning 2.6.3 over the walls. The author's name and the project's web address sit in the corner." width="1280" height="720">
+    <p class="plain">In March 2026, attackers published a poisoned release of the security scanner Trivy, v0.69.4, and force-pushed 76 of the 77 version tags of its GitHub Action, trivy-action, to their own code (CVE-2026-33634: <a href="https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23">Trivy's advisory</a>, <a href="https://nvd.nist.gov/vuln/detail/CVE-2026-33634">NIST record</a>). LiteLLM's build ran Trivy unpinned; with a PyPI token taken from that build, the attackers uploaded poisoned litellm 1.82.7 and 1.82.8 on 2026-03-24 (<a href="https://docs.litellm.ai/blog/security-townhall-updates">LiteLLM's account</a>, <a href="https://blog.pypi.org/posts/2026-04-02-incident-report-litellm-telnyx-supply-chain-attack/">PyPI's incident report</a>), and poisoned versions of telnyx (2026-03-27, <a href="https://github.com/advisories/GHSA-955r-262c-33jc">GitHub advisory</a>), lightning (2026-04-30, <a href="https://osv.dev/vulnerability/MAL-2026-3201">OSV record</a>, <a href="https://github.com/advisories/GHSA-w37p-236h-pfx3">Lightning AI's advisory</a>), and durabletask (2026-05-19, <a href="https://osv.dev/vulnerability/MAL-2026-4174">OSV record</a>, <a href="https://osv.dev/vulnerability/PYSEC-2026-207">PyPA advisory</a>) followed. A workflow that pinned trivy-action to a full commit SHA from after 2025-04-09 kept running the code its team had reviewed (<a href="https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23">Trivy's advisory</a>), and a 21-day cooldown, a waiting period before a new release may be installed, outlasted every one of those PyPI versions: PyPI or the maintainers pulled each within 12 days, and three of the four packages on the day of upload.</p>
+    <p class="plain">The author tells the story behind Guardian in <a href="https://www.linkedin.com/pulse/twenty-one-days-commit-hash-how-upgrade-safely-after-thomas-ncrwc"><i>Twenty-One Days and a Commit Hash</i></a>.</p>
     <p class="plain">Modern software is built upon thousands of open source projects. Programmers download these projects and every update to them. They often accept those updates without a second look. Attackers know this. They steal a project author's password, publish an update with harmful code hidden inside, and wait for it to spread. Guardian stands between the programmer and those updates. It looks for <a href="#signs">Indicators of Compromise</a> (signs that an attacker has taken over a project), such as malware reports about the project, a known security flaw, code that claims to come from a project but does not, and a version label that someone has moved to point at different code. Guardian reports every sign it finds, blocks the serious ones, and explains each decision in plain words. It also holds each new release for a cooldown, a waiting period you set, which gives security researchers time to find and report an attack.</p>
   </div>
 
@@ -383,6 +387,9 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
       </div>
       <figcaption>The cooldown buys time for detection; it does not guarantee detection. Your settings set the wait per package or Action, and a PyPI version's wait counts from its first upload, or, for an installed package, from the newest file that could be the one installed. For Actions, a commit that a workflow already pins is a notice while it is inside its cooldown, not a failure. For a commit still inside its cooldown, <code>pin</code> records it in the lock file, leaves the workflows alone, and gives the date on which to run <code>pin</code> again.</figcaption>
     </figure>
+    <div class="col prose">
+      <p>Freezing every package is no safer: old versions carry known flaws of their own, so Guardian also checks each version against known vulnerabilities.</p>
+    </div>
   </section>
 
   <section id="pins">
@@ -401,7 +408,7 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
         </tbody>
       </table>
     </div>
-    <p class="col aside"><code>install</code> takes only <code>NAME</code> or <code>NAME==VERSION</code>. It refuses web addresses, local paths, editable installs, and requirement-file options before pip resolves anything. Guardian 1.0.1 does not yet check requirements and lock files (<code>pyproject.toml</code>, <code>requirements*.txt</code>, <code>uv.lock</code>); a later release adds them. <code>check --envs</code> checks what a venv actually holds, however it got there.</p>
+    <p class="col aside"><code>install</code> takes only <code>NAME</code> or <code>NAME==VERSION</code>. It refuses web addresses, local paths, editable installs, and requirement-file options before pip resolves anything. Guardian 1.0.2 does not yet check requirements and lock files (<code>pyproject.toml</code>, <code>requirements*.txt</code>, <code>uv.lock</code>); a later release adds them. <code>check --envs</code> checks what a venv actually holds, however it got there.</p>
   </section>
 
   <section id="check">
@@ -622,7 +629,7 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
   <section id="json">
     <header>
       <span class="eyebrow">The API</span>
-      <h2>JSON format 1.0 for programs</h2>
+      <h2>JSON format 1.1 for programs</h2>
       <p class="lead col">Add <code>--json</code> to <code>check</code>, <code>protect</code>, <code>install</code>, or <code>pin</code>. The output is one ASCII object with sorted keys; an empty value is <code>null</code> or <code>[]</code>, never missing. Text and JSON come from the same findings.</p>
     </header>
     <div class="json-grid">
@@ -664,7 +671,7 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
       <span class="p">…</span>
     }
   ],
-  "format_version": "1.0",
+  "format_version": "1.1",
   "summary": {
     "checked": 1, "notices": 1,
     "skipped_in_scope": 0,
@@ -691,13 +698,26 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
     </div>
   </section>
 
+  <section id="questions">
+    <header>
+      <span class="eyebrow">Questions</span>
+      <h2>Two questions readers asked about the cooldown.</h2>
+    </header>
+    <div class="col prose">
+      <h3>A fix for a critical flaw is younger than 21 days: what then?</h3>
+      <p>Guardian reports the flaw in the version you have as <code>known-vulnerability</code>, and the cooldown holds the fixed version back. To take the fix now, shorten the cooldown for that one package just long enough to install it. Say requests 2.32.4, the fix for CVE-2024-47081, is 3 days old: add <code>"pypi:requests" = { cooldown_days = 3 }</code> under <code>[rules]</code> in <code>~/.config/ssc-guardian/config.toml</code>, the only settings file that may hold a <code>pypi:</code> rule, run <code>ssc-guardian install --venv .venv requests==2.32.4</code>, then delete the entry at once. Every later release of requests waits the full 21 days again. Guardian still checks the fix against the malware feeds and known vulnerabilities. Until the fix is 21 days old, <code>check --envs</code> reports it as a <code>cooldown</code> violation (exit 1). A cooldown cannot be overridden, so a gate that runs <code>check --envs</code> blocks until then.</p>
+      <h3>Does the Action cooldown hold back urgent fixes?</h3>
+      <p>No. It holds back <code>pin</code>, not your workflows. A commit that a workflow pins, and the lock file lists, is a <code>cooldown-wait</code> notice (exit 0) while it is inside its cooldown, and the notice gives the date it becomes eligible. To take an urgent fix at once, run <code>pin</code> on it, which records the young commit in the lock file, and point the workflow at that commit's SHA. To let <code>pin</code> rewrite the workflows sooner, shorten that Action's cooldown with a <code>[rules]</code> entry in the repository's <code>.ssc-guardian.toml</code>; a stricter value in <code>config.toml</code> still wins, and in CI Guardian reads the default branch's copy. A <code>[[start_date]]</code> entry can only make a commit's wait longer.</p>
+    </div>
+  </section>
+
   <section id="limits">
     <header>
       <h2>Known limitations</h2>
       <p class="lead col">Read these before you rely on any result.</p>
     </header>
     <ul class="limits">
-      <li><b>A reference implementation.</b> Not for production; no support and no stability promise.</li>
+      <li><b>A reference implementation.</b> Suitable for development work, not production; no support and no stability promise.</li>
       <li><b>Runs natively only on macOS.</b> On Linux only <code>check --repo</code> is supported, as in the CI example.</li>
       <li><b>Python and GitHub Actions only.</b> Homebrew, npm, and Cargo come later.</li>
       <li><b>Only what you name.</b> Guardian does not search the Mac for venvs.</li>
@@ -728,18 +748,18 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
     <ol class="steps">
       <li>
         <h3>Download the release.</h3>
-        <div class="term cmd"><pre>gh release download v1.0.1-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'</pre></div>
+        <div class="term cmd"><pre>gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'</pre></div>
       </li>
       <li>
         <h3>Verify it before anything runs.</h3>
         <p>Stop here if this step fails.</p>
-        <div class="term cmd"><pre>gh attestation verify ssc_guardian-1.0.1-py3-none-any.whl -R thomascburns/ssc-guardian \
+        <div class="term cmd"><pre>gh attestation verify ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian \
   --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.1-reference</pre></div>
+  --source-ref refs/tags/v1.0.2-reference</pre></div>
       </li>
       <li>
         <h3>Install it in its own environment.</h3>
-        <div class="term cmd"><pre>uv tool install ./ssc_guardian-1.0.1-py3-none-any.whl</pre></div>
+        <div class="term cmd"><pre>uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl</pre></div>
       </li>
       <li>
         <h3>Check a project.</h3>

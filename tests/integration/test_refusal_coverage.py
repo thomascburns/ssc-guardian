@@ -1045,7 +1045,8 @@ def test_rule_named_only_as_a_string_is_not_covered() -> None:
         "def test_helper(result):\n" + "".join(f"    _has(result, {code!r})\n" for code in [*_CODES[12:], *forms])
     )
     assert unnamed_codes({"tests/unit/test_asserts.py": asserts}, _yaml_only()) == []
-    # The real suite: every code is asserted somewhere.
+    # The real suite: every code is asserted somewhere, the in-scope reason #392 added included.
+    assert "awaiting-confirmation" in _CODES
     assert unnamed_codes(_test_files()) == []
 
 

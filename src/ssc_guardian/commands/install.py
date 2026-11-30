@@ -592,15 +592,9 @@ class Install:
             _say(err, [change, "Confirmed in advance (--yes)."])  # the record D15 asks for
         if not cli.confirm(change, verb=Verb.INSTALL, yes=request.yes, stdin=self.stdin or sys.stdin, stdout=err):
             _say(err, ["ssc-guardian: not confirmed; nothing installed. Add --yes to confirm in advance."])
-            collector.skipped.append(
-                Skip(
-                    PYPI,
-                    None,
-                    SkipReason.CHECK_ERROR,
-                    detail="not confirmed; nothing installed",
-                    site="install.not-confirmed",
-                )
-            )
+            # Every check passed and the change was shown: the skip says so, never "the check
+            # failed" (#392); its reason's text says nothing was written, so it has no detail.
+            collector.skipped.append(Skip(PYPI, None, SkipReason.AWAITING_CONFIRMATION, site="install.not-confirmed"))
             return
         self._apply(staged, runner, collector, err)
 

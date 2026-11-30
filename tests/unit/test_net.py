@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import logging
 import os
 import pickle
 import re
+import ssl
 import stat
 import time
 import urllib.request
@@ -907,3 +910,250 @@ def test_read_refuses_a_body_over_the_size_cap() -> None:
     response: Any = Endless()
     with refuses("net.response-too-large"), pytest.raises(FeedError, match="pypi.org sent more than 10 bytes"):
         net._read(response, "https://pypi.org/simple/x/", 10)
+
+
+# --- whole bodies: the real urllib transport over fake sockets ---------------------------
+
+WHOLE = b'{"name": "requests", "n": 12}'  # 29 bytes
+CUT = 22  # bytes of WHOLE that arrive when the end is dropped
+
+
+def answer(body: bytes, *, length: int | None = None, status: str = "200 OK") -> bytes:
+    """A raw HTTP/1.1 answer whose Content-Length is ``length`` (the body's own by default)."""
+    size = len(body) if length is None else length
+    head = f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n\r\n"
+    return head.encode("ascii") + body
+
+
+def unsized_answer(body: bytes) -> bytes:
+    """An answer with no Content-Length and no chunks: read to the end of the connection."""
+    return b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body
+
+
+def chunked_answer(body: bytes, *, whole: bool) -> bytes:
+    """``body`` as one chunk; when not ``whole``, a second chunk starts and the connection ends."""
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    chunk = b"%x\r\n%s\r\n" % (len(body), body)
+    return head + chunk + (b"0\r\n\r\n" if whole else b"20\r\nshort")
+
+
+class FakeSocket:
+    """A connected socket that answers ``reply`` and records what is sent; no network."""
+
+    def __init__(self, reply: bytes) -> None:
+        self.reply = reply
+        self.sent = bytearray()
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+    def makefile(self, mode: str, *args: object, **kwargs: object) -> io.BytesIO:
+        return io.BytesIO(self.reply)
+
+    def close(self) -> None:
+        return None
+
+
+@dataclass
+class Wire:
+    """Each connection the keep-open HTTPS connection makes answers the next scripted answer
+    (the last repeats); every socket is kept, with what was sent on it."""
+
+    answers: list[bytes]
+    sockets: list[FakeSocket] = field(default_factory=list)
+
+    def connect(self, connection: Any) -> None:
+        sock = FakeSocket(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+        self.sockets.append(sock)
+        connection.sock = sock
+
+
+def wire(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> Wire:
+    """Route :func:`net.urllib_transport` over fake sockets answering ``answers``. The opener is
+    built as ``net._OPENER`` is, with an empty proxy table, so no proxy setting is read or used."""
+    fake = Wire(list(answers))
+
+    def connect(connection: Any) -> None:
+        fake.connect(connection)
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        net._NoRedirect(),
+        net.KeepConnectionOpenHTTPSHandler(),
+        net.KeepConnectionOpenHTTPHandler(),
+    )
+    monkeypatch.setattr(net, "_OPENER", opener)
+    monkeypatch.setattr(net.KeepConnectionOpenHTTPSConnection, "connect", connect)
+    return fake
+
+
+def wired(clock: Clock | None = None) -> Client:
+    clock = clock or Clock()
+    return Client(transport=net.urllib_transport, sleep=clock.sleep, monotonic=clock.monotonic)
+
+
+def test_body_shorter_than_content_length_is_cut_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert len(WHOLE) == 29
+    cut = answer(WHOLE[:CUT], length=len(WHOLE))
+    # Without the length check, the cut body reached the JSON parser and read as "not JSON".
+    with refuses("net.sent-response-not-json"), pytest.raises(FeedError, match="not JSON"):
+        Response(200, {}, WHOLE[:CUT], PYPI_URL).json()
+
+    # A feed: refused by length, retried, never parsed.
+    fake = wire(monkeypatch, cut)
+    said = "pypi.org sent a body cut short: got 22 of 29 bytes after 2 retries"
+    with refuses("net.feed-retries-exhausted"), pytest.raises(FeedError, match=re.escape(said)) as raised:
+        wired().get(PYPI_URL, accept="application/json", limit=1000).json()
+    assert "not JSON" not in str(raised.value)
+    assert raised.value.reason is SkipReason.FEED_FAILURE
+    assert len(fake.sockets) == 3
+
+    # GitHub keeps its no-retry rule: the first cut body is the failure.
+    fake = wire(monkeypatch, cut)
+    said = "api.github.com sent a body cut short: got 22 of 29 bytes"
+    with refuses("net.github-body-cut-short"), pytest.raises(FeedError, match=re.escape(said)) as raised:
+        wired().get(GH, accept="application/json", limit=1000)
+    assert str(raised.value) == said
+    assert len(fake.sockets) == 1
+
+    # The transport itself: an OSError, for a 2xx body and for an error status's body alike.
+    for status in ("200 OK", "404 Not Found"):
+        wire(monkeypatch, answer(WHOLE[:CUT], length=len(WHOLE), status=status))
+        with pytest.raises(net.BodyCutShortError, match=re.escape("got 22 of 29 bytes")):
+            net.urllib_transport(urllib.request.Request(PYPI_URL), 5.0, 1000)
+
+    # The byte limit still comes first: a body over it is too large, not cut short.
+    wire(monkeypatch, answer(b"x" * 20, length=40))
+    with refuses("net.response-too-large"), pytest.raises(FeedError, match="pypi.org sent more than 10 bytes"):
+        wired().get(PYPI_URL, accept="application/json", limit=10)
+
+
+def test_chunked_body_that_ends_early_is_cut_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    part = WHOLE[:16]
+    fake = wire(monkeypatch, chunked_answer(part, whole=False))
+    said = "pypi.org sent a body cut short: got 16 bytes after 2 retries"
+    with refuses("net.feed-retries-exhausted"), pytest.raises(FeedError, match=re.escape(said)) as raised:
+        wired().get(PYPI_URL, accept="application/json", limit=1000)
+    assert "could not be reached" not in str(raised.value)
+    assert len(fake.sockets) == 3
+
+
+def test_cut_body_is_retried_within_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    cut = answer(WHOLE[:CUT], length=len(WHOLE))
+
+    # A cut body, then a whole one: one retry, after the first backoff.
+    clock = Clock()
+    fake = wire(monkeypatch, cut, answer(WHOLE))
+    assert wired(clock).get(PYPI_URL, accept="application/json", limit=1000).json() == {"name": "requests", "n": 12}
+    assert len(fake.sockets) == 2
+    assert clock.slept == [1.0]
+
+    # Cut every time: two retries, then a failure.
+    clock = Clock()
+    fake = wire(monkeypatch, cut)
+    with refuses("net.feed-retries-exhausted"), pytest.raises(FeedError, match="got 22 of 29 bytes after 2 retries"):
+        wired(clock).get(PYPI_URL, accept="application/json", limit=1000)
+    assert len(fake.sockets) == 3
+    assert clock.slept == [1.0, 4.0]
+
+    # The first attempt took 59.5 s, so no retry fits in the 60 s budget.
+    clock = Clock()
+
+    def slow(request: urllib.request.Request, timeout: float, limit: int) -> Response:
+        clock.now += 59.5
+        return net.urllib_transport(request, timeout, limit)
+
+    fake = wire(monkeypatch, cut, answer(WHOLE))
+    said = "pypi.org sent a body cut short: got 22 of 29 bytes; no retry fits in 60 s"
+    with refuses("net.no-retry-fits-deadline"), pytest.raises(FeedError, match=re.escape(said)):
+        Client(transport=slow, sleep=clock.sleep, monotonic=clock.monotonic).get(PYPI_URL, accept="*/*", limit=1000)
+    assert len(fake.sockets) == 1
+    assert clock.slept == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        answer(WHOLE),
+        unsized_answer(WHOLE),
+        chunked_answer(WHOLE, whole=True),
+        # Repeated: the first Content-Length counts, as http.client reads it.
+        answer(WHOLE).replace(b"Content-Length: 29\r\n", b"Content-Length: 29\r\nContent-Length: 40\r\n"),
+    ],
+    ids=["content-length", "no-content-length", "chunked", "repeated-content-length"],
+)
+def test_complete_body_reads_unchanged(monkeypatch: pytest.MonkeyPatch, reply: bytes) -> None:
+    fake = wire(monkeypatch, reply)
+    first = wired().get(PYPI_URL, accept="application/json", limit=1000)
+    again = wired().get(PYPI_URL, accept="application/json", limit=1000)  # idempotent on re-run
+    assert first.status == again.status == 200
+    assert first.body == again.body == WHOLE
+    assert len(fake.sockets) == 2
+
+
+def test_no_body_by_status_is_not_cut_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A 204 carries no body, whatever its Content-Length says.
+    wire(monkeypatch, b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n")
+    response = wired().get(PYPI_URL, accept="application/json", limit=1000)
+    assert (response.status, response.body) == (204, b"")
+
+
+def test_transport_does_not_ask_the_server_to_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    headers = {"Connection": "close", "Accept": "application/json", "User-Agent": "ssc-guardian"}
+    sent: dict[type, bytes] = {}
+    kinds = (http.client.HTTPSConnection, net.KeepConnectionOpenHTTPSConnection, net.KeepConnectionOpenHTTPConnection)
+    for kind in kinds:
+        connection: Any = kind("pypi.org")
+        connection.sock = sock = FakeSocket(answer(WHOLE))
+        connection.request("GET", "/simple/requests/", headers=headers)
+        sent[kind] = bytes(sock.sent)
+        connection.close()
+    stock = sent[http.client.HTTPSConnection]
+    assert b"\r\nConnection: close\r\n" in stock  # what urllib's own connection would send
+    for kind in kinds[1:]:
+        # keep-alive in place of close; every other header unchanged, in order.
+        assert sent[kind] == stock.replace(b"\r\nConnection: close\r\n", b"\r\nConnection: keep-alive\r\n")
+
+    # A header name given as bytes, in any case, is the same header.
+    by_bytes: Any = net.KeepConnectionOpenHTTPSConnection("pypi.org")
+    by_bytes.sock = sock = FakeSocket(b"")
+    by_bytes.putrequest("GET", "/")
+    by_bytes.putheader(b"CONNECTION", b"close")
+    by_bytes.endheaders()
+    assert b"\r\nCONNECTION: keep-alive\r\n" in sock.sent and b"close" not in sock.sent
+
+    # Through urllib itself, which sets Connection: close after the request's own headers.
+    fake = wire(monkeypatch, answer(WHOLE))
+    net.urllib_transport(urllib.request.Request(PYPI_URL, headers={"Connection": "close"}), 5.0, 1000)
+    (sock,) = fake.sockets
+    lines = bytes(sock.sent).split(b"\r\n")
+    assert b"Connection: keep-alive" in lines
+    assert not any(b"close" in line.lower() for line in lines)
+
+
+def test_opener_uses_the_keep_open_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Handler types only: the opener's proxy handler may hold this machine's proxy, never read.
+    # (typeshed leaves out OpenerDirector's handlers and handle_open, both public.)
+    real: Any = net._OPENER
+    kinds = [type(handler) for handler in real.handlers]
+    for kind in (net._NoRedirect, net.KeepConnectionOpenHTTPSHandler, net.KeepConnectionOpenHTTPHandler):
+        assert kinds.count(kind) == 1
+    for default in (urllib.request.HTTPSHandler, urllib.request.HTTPHandler, urllib.request.HTTPRedirectHandler):
+        assert default not in kinds
+    (https,) = [h for h in real.handle_open["https"] if not isinstance(h, urllib.request.ProxyHandler)]
+    (plain,) = [h for h in real.handle_open["http"] if not isinstance(h, urllib.request.ProxyHandler)]
+    assert type(https) is net.KeepConnectionOpenHTTPSHandler
+    assert type(plain) is net.KeepConnectionOpenHTTPHandler
+    assert https.context.verify_mode is ssl.CERT_REQUIRED
+    assert https.context.check_hostname is True
+
+    # Built the same way with a proxy set, urllib's proxy handler opens HTTPS first.
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, "http://proxy.example.invalid:3128")
+    opener: Any = urllib.request.build_opener(
+        net._NoRedirect(), net.KeepConnectionOpenHTTPSHandler(), net.KeepConnectionOpenHTTPHandler()
+    )
+    assert [type(h) for h in opener.handle_open["https"]] == [
+        urllib.request.ProxyHandler,
+        net.KeepConnectionOpenHTTPSHandler,
+    ]

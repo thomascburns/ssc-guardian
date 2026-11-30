@@ -542,11 +542,8 @@ class Pin:
             _say(err, [text, "Confirmed in advance (--yes)."])  # the record D15 asks for
         if not cli.confirm(text, verb=Verb.PIN, yes=request.yes, stdin=self.stdin or sys.stdin, stdout=err):
             _say(err, ["ssc-guardian: not confirmed; nothing written. Add --yes to confirm in advance."])
-            collector.skipped.append(
-                Skip(
-                    GHA, root, SkipReason.CHECK_ERROR, detail="not confirmed; nothing written", site="pin.not-confirmed"
-                )
-            )
+            # Every check passed and the change was shown (#392): no check failed.
+            collector.skipped.append(Skip(GHA, root, SkipReason.AWAITING_CONFIRMATION, site="pin.not-confirmed"))
             return collector.result()
         _apply(change, collector, err)
         return collector.result()
