@@ -114,6 +114,23 @@ check.
 **Never install Guardian into a project's own venv.** Packages there can run code through
 `.pth` files when the interpreter starts. `uv tool` and `uvx` give Guardian its own environment.
 
+### From PyPI
+
+From 1.0.2, each release is also on PyPI as `ssc-guardian`. After a release is published, the
+release workflow checks that its wheel is the attested one and uploads that file, byte for byte,
+through PyPI's Trusted Publishing. The file on PyPI is therefore the release's wheel: its SHA-256
+on PyPI's file page equals the release's `.sha256` file, and the `gh attestation verify` command
+above checks a copy downloaded from PyPI as well. PyPI's page also shows the upload's
+provenance.
+
+```sh
+uv tool install ssc-guardian==1.0.2
+```
+
+For 21 days after each upload, a uv or pip cooldown, the one `protect` writes included, keeps the
+new version from installing from PyPI, and `check --envs` reports an install of it as a
+`cooldown` violation (see [Edge cases](#edge-cases)). The release wheel installs at once.
+
 A venv made with Apple's Python 3.9 (`python3 -m venv` on a new Mac) comes with a pip that ignores
 the cooldown. The newest pip that runs on 3.9, pip 26.0, takes only a fixed date, which goes stale
 about weekly, so recreate the venv with uv's Python, for example `uv venv --python 3.11 --seed`.
@@ -415,7 +432,8 @@ default branch's copy. A `[[start_date]]` entry can only make a commit's wait lo
   replaced one.
 - Guardian doesn't check the Python interpreter program itself.
 - Docker image contents, code an Action downloads while it runs, and npm code bundled in
-  JavaScript Actions are not checked.
+  JavaScript Actions are not checked. That includes the uploader image the release workflow
+  runs to publish to PyPI, which it pins by digest.
 - Guardian does not read a publisher's own CI workflows, where the March 2025 hop ran; it
   catches that case on the consumer's side.
 
@@ -457,10 +475,12 @@ default branch's copy. A `[[start_date]]` entry can only make a commit's wait lo
 - A fix is matched to the venv's Python as X.Y only, so a fix whose wheel requires a later patch
   release (`>=3.12.1` on a 3.12.4 venv) reads as no fit and ends no override in `check --envs`
   or `install`; pip may still install it on a loose request.
-- Guardian's own install from the release wheel (`uv tool install ./<wheel>`) has no PyPI upload
-  date, so a `check --envs` path that covers uv's tool folder (`~/.local/share/uv/tools` by
-  default), such as `--path ~`, always exits 2 with an `unknown-age` skip that names
-  `ssc-guardian`. Name the venvs or folders to check instead of your home folder.
+- `check --envs` dates Guardian's own install, from the release wheel or from PyPI, by PyPI's
+  upload of that version. For 21 days after each upload, a `check --envs` path that covers uv's
+  tool folder (`~/.local/share/uv/tools` by default), such as `--path ~`, reports the install as
+  a `cooldown` violation (exit 1); after that it passes. A version PyPI does not hold, such as
+  1.0.1 and earlier, has no upload date, so that path always exits 2 with an `unknown-age` skip
+  that names `ssc-guardian`. Name the venvs or folders to check instead of your home folder.
 - A file added to an old release on PyPI is as young as its own upload, so `check --envs` dates
   an installed package by the newest file of its release that could be the one installed: in a
   venv, any file that fits the venv's Python and this Mac. Outside a venv, Guardian goes by the

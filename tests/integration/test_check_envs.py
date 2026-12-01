@@ -1148,6 +1148,51 @@ def test_unknown_age_skip_text_is_idempotent_on_re_run(tmp_path: Path, client: C
     assert _unknown_age_line(site, "my-tool 0.1.0") in first[1].splitlines()
 
 
+def _guardian_on_pypi(uploaded: str) -> dict[str, Any]:
+    """PyPI's page for ssc-guardian once the 1.0.2 release wheel is uploaded there (#299): the same
+    file name, ``ssc_guardian-1.0.2-py3-none-any.whl``, as the GitHub release's wheel."""
+    return {
+        "meta": {"api-version": "1.4"},
+        "name": "ssc-guardian",
+        "files": [_wheel("ssc_guardian", "1.0.2", uploaded)],
+        "versions": ["1.0.2"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("uploaded", "code", "rules"),
+    [
+        # Negative control: PyPI lacks the version, so the install stays #298's endless unknown-age skip.
+        pytest.param(None, 2, [], id="not-on-pypi"),
+        # TODAY is 2026-11-03: a day after the upload, the install is a cooldown violation.
+        pytest.param("2026-11-02T12:00:00Z", 1, ["cooldown"], id="uploaded-a-day-ago"),
+        # Past the 21-day cooldown, the install passes.
+        pytest.param("2026-10-01T12:00:00Z", 0, [], id="uploaded-past-the-cooldown"),
+    ],
+)
+def test_guardians_own_wheel_install_is_dated_once_pypi_holds_its_version(
+    tmp_path: Path,
+    client: Client,
+    monkeypatch: pytest.MonkeyPatch,
+    uploaded: str | None,
+    code: int,
+    rules: list[str],
+) -> None:
+    # #299: Guardian installed from the GitHub release wheel (`uv tool install ./<wheel>`) is
+    # dated by PyPI's upload of the same version once PyPI holds it, so each upload makes that
+    # install a cooldown violation for the cooldown's 21 days, then it passes (README, Edge cases).
+    if uploaded is not None:
+        monkeypatch.setitem(PAGES, "ssc-guardian", _guardian_on_pypi(uploaded))
+    site = _archive_installs(tmp_path, ("ssc-guardian", "1.0.2"))
+    with refuses("policy.cooldown") if code == 1 else nullcontext():
+        result, doc, _ = _check(tmp_path, client)
+    assert result == doc["exit_code"] == code, doc
+    assert [(f["rule"], f["item"], f["place"]) for f in doc["findings"]] == [
+        (rule, "ssc-guardian", str(site)) for rule in rules
+    ]
+    assert _reasons(doc) == (["unknown-age"] if uploaded is None else [])
+
+
 def test_unknown_age_detail_keeps_the_installed_version_spelling(tmp_path: Path, client: Client) -> None:
     # #284: the version as installed, as pip and uv show it; the canonical form drops trailing zeros.
     site = _archive_installs(tmp_path, ("My_Tool", "1.0.0"))

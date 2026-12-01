@@ -33,7 +33,11 @@ does not compare a rehearsal's version. Any other pre-release (``a<n>``, ``b<n>`
 no tag form and is a problem. The pre-release rule is ``tests/unit/test_release_docs.py``'s. The release
 notes stay true once the release is published (#309): they name the commit, the wheel and its
 SHA-256, point at SECURITY.md and end with a ``Known issues:`` line, with no draft-only wording
-and no link to the development repository. No network;
+and no link to the development repository. The PyPI upload (#299) runs only in the public
+repository, on a published release or a manual run: ``pypi-verify``, with no environment and no
+OIDC token, checks the tag, verifies the attestation, the release and its wheel, and passes the
+wheel on; ``pypi`` alone holds the ``pypi`` environment and the OIDC token, checks the wheel
+against the verified SHA-256 and uploads it with the pinned uploader image. No network;
 nothing is written outside ``tmp_path``.
 """
 
@@ -68,6 +72,7 @@ PUBLIC_REPOSITORY = "thomascburns/ssc-guardian"
 # form of the development repository's name; the checks that need it run in that repository (#325).
 OTHER_REPOSITORY = "thomascburns/ssc-guardian-fork"
 
+IMAGE_REF = re.compile(r"^docker://[a-z0-9.-]+(?:/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$")
 SHA_REF = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@\s]+)?@[0-9a-f]{40}$")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?P<rest>.*)$")
 VERSION_COMMENT = re.compile(r"^\s+#\s+(?P<version>v\d+(?:\.\d+){0,2})\s*$")
@@ -82,6 +87,12 @@ EXPECTED_PINS: dict[str, tuple[str, str]] = {
     "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
     "actions/download-artifact": ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2"),
     "actions/attest": ("1e69f48acb82d1966a394da916b4c1698aa569d6", "v4.2.2"),
+    # Not an Action pin: pypa/gh-action-pypi-publish's own image, the one its v1.14.3 commit
+    # 7245906fb61fa33a13554f9d5fb856fe61758086 runs, pinned by digest (owner's ruling of 2026-11-30, #299).
+    "docker://ghcr.io/pypa/gh-action-pypi-publish": (
+        "sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc",
+        "v1.14.3",
+    ),
 }
 REUSED_FROM_CI = ("actions/checkout", "actions/setup-python")
 
@@ -105,6 +116,48 @@ TAG_PATTERN = "v*-reference"
 WHEEL_GLOB = "ssc_guardian-*-py3-none-any.whl"
 HASH_CHECK = f"sha256sum -c {WHEEL_GLOB}.sha256"
 CHECKOUT_WITH = {"persist-credentials": "false"}
+
+# PyPI (#299): two jobs, public repository only, on a published release or a manual run, never on
+# the tag push; compared whole, like the conditions above. pypi-verify makes every refusal with no
+# environment and no OIDC token; pypi alone holds the environment and the OIDC token, and uploads
+# with the uploader's image, every input given (the action's defaults do not apply to its image).
+PYPI_CONDITION = (
+    f"github.repository == '{PUBLIC_REPOSITORY}'"
+    " && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')"
+)
+PYPI_VERIFY, PYPI = "pypi-verify", "pypi"
+PYPI_PERMISSIONS = {
+    PYPI_VERIFY: {"contents": "read", "attestations": "read"},
+    PYPI: {"contents": "read", "id-token": "write"},
+}
+UPLOADER = "docker://ghcr.io/pypa/gh-action-pypi-publish"
+UPLOADER_WITH = {
+    "user": "__token__",
+    "repository-url": "https://upload.pypi.org/legacy/",
+    "packages-dir": "pypi-dist",
+    "verify-metadata": "true",
+    "skip-existing": "false",
+    "verbose": "true",
+    "print-hash": "true",
+    "attestations": "true",
+}
+RELEASE_TRIGGER = {"types": ["published"]}
+CONCURRENCY = {
+    "group": f"${{{{ github.repository == '{PUBLIC_REPOSITORY}'"
+    " && github.event_name != 'push' && 'pypi' || 'release' }}",
+    "cancel-in-progress": "false",
+}
+VERIFY_STEP = "Verify the release's wheel"
+PYPI_CHECK_STEP = "Check the wheel against the verified SHA-256"
+PYPI_TAG_TEST = '[[ ! "$RELEASE_TAG" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+-reference$ ]]'
+# The flags SECURITY.md gives users, so the attestation is this workflow's, for this tag, made on
+# GitHub's runners.
+ATTESTATION_VERIFY = (
+    'gh attestation verify "$assets/$wheel" --repo thomascburns/ssc-guardian'
+    " --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml"
+    ' --source-ref "refs/tags/$RELEASE_TAG" --deny-self-hosted-runners'
+)
+RELEASE_VERIFY = ('gh release verify "$RELEASE_TAG"', 'gh release verify-asset "$RELEASE_TAG" "$assets/$wheel"')
 
 
 @dataclass(frozen=True)
@@ -147,6 +200,8 @@ def _run_lines(job: dict[str, Any]) -> list[str]:
 
 
 def _action(ref: str) -> str:
+    if ref.startswith("docker://"):
+        return ref.split("@", 1)[0]
     return "/".join(ref.split("@", 1)[0].split("/")[:2])
 
 
@@ -161,6 +216,10 @@ def _attest_jobs(wf: Workflow) -> dict[str, dict[str, Any]]:
     return {n: j for n, j in _jobs(wf).items() if any(_action(r) == "actions/attest" for r in _uses(j))}
 
 
+def _upload_jobs(wf: Workflow) -> dict[str, dict[str, Any]]:
+    return {n: j for n, j in _jobs(wf).items() if any(_action(r) == UPLOADER for r in _uses(j))}
+
+
 def _release_jobs(wf: Workflow) -> dict[str, dict[str, Any]]:
     return {n: j for n, j in _jobs(wf).items() if any("gh release create" in line for line in _run_lines(j))}
 
@@ -169,8 +228,13 @@ def _release_jobs(wf: Workflow) -> dict[str, dict[str, Any]]:
 
 
 def unpinned_uses(wf: Workflow) -> list[str]:
-    """Every ``uses:`` that is not ``owner/repo@<40-hex commit SHA>``."""
-    return [f"{name}: {ref}" for name, job in _jobs(wf).items() for ref in _uses(job) if not SHA_REF.match(ref)]
+    """Every ``uses:`` that is not ``owner/repo@<40-hex commit SHA>`` or a Docker image by digest."""
+    return [
+        f"{name}: {ref}"
+        for name, job in _jobs(wf).items()
+        for ref in _uses(job)
+        if not SHA_REF.match(ref) and not IMAGE_REF.match(ref)
+    ]
 
 
 def pin_comment_problems(wf: Workflow) -> list[str]:
@@ -255,7 +319,7 @@ def requirement_problems(text: str) -> list[str]:
 
 WRITE_NEEDS: dict[str, tuple[str, Callable[[str, Workflow], bool]]] = {
     "contents": ("creates the release", lambda name, wf: name in _release_jobs(wf)),
-    "id-token": ("attests", lambda name, wf: name in _attest_jobs(wf)),
+    "id-token": ("attests or uploads to PyPI", lambda name, wf: name in _attest_jobs(wf) or name in _upload_jobs(wf)),
     "attestations": ("attests", lambda name, wf: name in _attest_jobs(wf)),
 }
 
@@ -283,13 +347,17 @@ def permission_problems(wf: Workflow) -> list[str]:
 
 
 def trigger_problems(wf: Workflow) -> list[str]:
-    """Only a pushed tag and a manual run start it: no pull request of any kind, no branch push.
-    The build job, which every other job needs, runs on a pushed tag only in the public repository
-    and on a manual run only in the development repository."""
+    """Only a pushed tag, a published release and a manual run start it: no pull request of any
+    kind, no branch push, no other release activity (a draft's). The build job, which every other
+    job but the two PyPI jobs needs, runs on a pushed tag only in the public repository and on a
+    manual run only in the development repository; the PyPI jobs run only in the public repository,
+    on a published release or a manual run, never on the tag push (#299)."""
     on = wf.doc.get("on")
     if not isinstance(on, dict):
-        return [f"triggers {on!r} are not a mapping of push and workflow_dispatch"]
-    problems = [f"trigger {key} is not allowed" for key in on if key not in ("push", "workflow_dispatch")]
+        return [f"triggers {on!r} are not a mapping of push, release and workflow_dispatch"]
+    problems = [f"trigger {key} is not allowed" for key in on if key not in ("push", "release", "workflow_dispatch")]
+    if "release" in on and on["release"] != RELEASE_TRIGGER:
+        problems.append(f"release trigger {on['release']!r} is not {RELEASE_TRIGGER!r}")
     push = on.get("push")
     if push is not None and (not isinstance(push, dict) or set(push) != {"tags"}):
         problems.append(f"push trigger {push!r} is not tags only")
@@ -301,7 +369,10 @@ def trigger_problems(wf: Workflow) -> list[str]:
         problems.append(f"build: runs when {found}, not when {BUILD_CONDITION!r}")
     for name, job in _jobs(wf).items():
         needs = job.get("needs") or []
-        if name != "build" and "build" not in ([needs] if isinstance(needs, str) else needs):
+        if name in (PYPI_VERIFY, PYPI):
+            if _condition(job) != PYPI_CONDITION:
+                problems.append(f"{name}: runs when {_condition(job) or 'always'!r}, not when {PYPI_CONDITION!r}")
+        elif name != "build" and "build" not in ([needs] if isinstance(needs, str) else needs):
             problems.append(f"{name}: does not need build, so the build job's condition does not gate it")
     return problems
 
@@ -539,6 +610,85 @@ def integrity_step_problems(wf: Workflow) -> list[str]:
     return problems
 
 
+def _named_step(job: dict[str, Any], name: str) -> tuple[int | None, dict[str, Any]]:
+    index = _step_index(_steps(job), lambda s: s.get("name") == name)
+    return index, (_steps(job)[index] if index is not None else {})
+
+
+def pypi_problems(wf: Workflow) -> list[str]:
+    """The PyPI upload (#299). pypi-verify (no environment, no OIDC token) checks the tag before
+    any gh call, verifies the attestation with SECURITY.md's flags and the release and its asset,
+    and passes the wheel on; pypi needs it, runs in the pypi environment, checks the wheel against
+    the verified SHA-256 and uploads only pypi-dist with the reviewed inputs. No checkout, no
+    secret; builds and uploads queue apart."""
+    problems: list[str] = []
+    jobs = _jobs(wf)
+    if wf.doc.get("concurrency") != CONCURRENCY:
+        problems.append(f"concurrency {wf.doc.get('concurrency')!r} is not {CONCURRENCY!r}")
+    if "secrets." in wf.text:
+        problems.append("a job reads a secret")
+    if set(_upload_jobs(wf)) != {PYPI}:
+        problems.append(f"the uploader runs in {sorted(_upload_jobs(wf))}, not only in {PYPI}")
+    verify, upload = jobs.get(PYPI_VERIFY), jobs.get(PYPI)
+    if verify is None or upload is None:
+        return [*problems, f"no {PYPI_VERIFY} and {PYPI} jobs"]
+    for name, job in ((PYPI_VERIFY, verify), (PYPI, upload)):
+        if job.get("permissions") != PYPI_PERMISSIONS[name]:
+            problems.append(f"{name}: permissions {job.get('permissions')!r} are not {PYPI_PERMISSIONS[name]!r}")
+        if any(_action(r) == "actions/checkout" for r in _uses(job)):
+            problems.append(f"{name}: checks out code")
+    if "environment" in verify:
+        problems.append(f"{PYPI_VERIFY}: runs in an environment, so the owner would approve before the checks")
+    if upload.get("environment") != "pypi":
+        problems.append(f"{PYPI}: environment {upload.get('environment')!r} is not 'pypi'")
+    if upload.get("needs") not in (PYPI_VERIFY, [PYPI_VERIFY]):
+        problems.append(f"{PYPI}: does not need {PYPI_VERIFY}")
+    if verify.get("outputs") != {"sha256": "${{ steps.verify.outputs.sha256 }}"}:
+        problems.append(f"{PYPI_VERIFY}: does not pass on the verified SHA-256")
+
+    index, step = _named_step(verify, VERIFY_STEP)
+    run = str(step.get("run", "")).replace("\\\n", " ")
+    lines = [" ".join(line.split()) for line in run.splitlines()]
+    if index is None or step.get("id") != "verify":
+        problems.append(f"{PYPI_VERIFY}: no step {VERIFY_STEP!r} with id verify")
+    if (step.get("env") or {}).get("GH_REPO") != PUBLIC_REPOSITORY:
+        problems.append(f"{PYPI_VERIFY}: GH_REPO is not {PUBLIC_REPOSITORY}")
+    tag_test = next((i for i, line in enumerate(lines) if PYPI_TAG_TEST in line), None)
+    first_gh = next((i for i, line in enumerate(lines) if re.search(r"(?:^|\$\(|\s)gh\s", line)), None)
+    if tag_test is None or first_gh is None or tag_test > first_gh:
+        problems.append(f"{PYPI_VERIFY}: the tag is not checked against the release pattern before the first gh call")
+    for command in (ATTESTATION_VERIFY, *RELEASE_VERIFY):
+        if command not in lines:
+            problems.append(f"{PYPI_VERIFY}: no `{command}`")
+    after = _step_index(
+        _steps(verify),
+        lambda s: (
+            _action(str(s.get("uses", ""))) == "actions/upload-artifact"
+            and s.get("with", {}).get("name") == "pypi-wheel"
+        ),
+    )
+    if index is None or after is None or after < index:
+        problems.append(f"{PYPI_VERIFY}: the verified wheel is not passed on after the checks")
+
+    steps = _steps(upload)
+    download = _step_index(
+        steps,
+        lambda s: (
+            _action(str(s.get("uses", ""))) == "actions/download-artifact"
+            and s.get("with") == {"name": "pypi-wheel", "path": "pypi-dist"}
+        ),
+    )
+    check, check_step = _named_step(upload, PYPI_CHECK_STEP)
+    uploader = _step_index(steps, lambda s: _action(str(s.get("uses", ""))) == UPLOADER)
+    if download is None or check is None or uploader is None or not download < check < uploader:
+        problems.append(f"{PYPI}: not download, then {PYPI_CHECK_STEP!r}, then upload")
+    if check_step.get("working-directory") != "pypi-dist" or "sha256sum -c -" not in str(check_step.get("run", "")):
+        problems.append(f"{PYPI}: {PYPI_CHECK_STEP!r} does not check pypi-dist")
+    if uploader is not None and steps[uploader].get("with") != UPLOADER_WITH:
+        problems.append(f"{PYPI}: the upload takes {steps[uploader].get('with')!r}, not {UPLOADER_WITH!r}")
+    return problems
+
+
 ALL_WORKFLOW_CHECKS: tuple[Callable[[Workflow], list[str]], ...] = (
     unpinned_uses,
     pin_comment_problems,
@@ -550,6 +700,7 @@ ALL_WORKFLOW_CHECKS: tuple[Callable[[Workflow], list[str]], ...] = (
     draft_problems,
     notes_problems,
     integrity_step_problems,
+    pypi_problems,
 )
 
 
@@ -563,7 +714,7 @@ def release() -> Workflow:
 
 def test_release_workflow_reads_with_guardians_reader(release: Workflow) -> None:
     assert release.doc["name"] == "Release"
-    assert set(_jobs(release)) == {"build", "attest", "release"}
+    assert set(_jobs(release)) == {"build", "attest", "release", PYPI_VERIFY, PYPI}
 
 
 @pytest.mark.parametrize("check", ALL_WORKFLOW_CHECKS, ids=lambda c: c.__name__)
@@ -1272,3 +1423,427 @@ def test_planted_requirements_fail(old: str, new: str, expected: str) -> None:
     assert text.count(old) == 1
     problems = requirement_problems(text.replace(old, new))
     assert any(expected in p for p in problems), problems
+
+
+# --- PyPI (#299) -------------------------------------------------------------------
+
+PYPI_VERIFY_IF = f"    # the owner is asked to approve the upload.\n    if: {PYPI_CONDITION}\n"
+PYPI_IF = f"names this workflow and environment.\n    if: {PYPI_CONDITION}\n"
+TAG_PUSH_TOO = (
+    f"github.repository == '{PUBLIC_REPOSITORY}' && (github.event_name == 'release'"
+    " || github.event_name == 'workflow_dispatch' || github.event_name == 'push')"
+)
+UPLOADER_LINE = "      - uses: docker://ghcr.io/pypa/gh-action-pypi-publish@sha256:411241df"
+PYPI_PLANTS = [
+    pytest.param(
+        trigger_problems,
+        PYPI_IF,
+        PYPI_IF.replace(PYPI_CONDITION, TAG_PUSH_TOO),
+        "pypi: runs when",
+        id="pypi-on-tag-push",
+    ),
+    pytest.param(
+        trigger_problems,
+        PYPI_VERIFY_IF,
+        PYPI_VERIFY_IF.replace(PYPI_CONDITION, TAG_PUSH_TOO),
+        "pypi-verify: runs when",
+        id="pypi-verify-on-tag-push",
+    ),
+    pytest.param(
+        trigger_problems,
+        PYPI_IF,
+        PYPI_IF.replace(f"github.repository == '{PUBLIC_REPOSITORY}' && ", ""),
+        "pypi: runs when",
+        id="pypi-in-every-repository",
+    ),
+    pytest.param(trigger_problems, PYPI_IF, PYPI_IF.split("    if:")[0], "pypi: runs when", id="pypi-always"),
+    pytest.param(
+        trigger_problems,
+        "      - published\n",
+        "      - published\n      - created\n",
+        "release trigger",
+        id="draft-created-event",
+    ),
+    pytest.param(
+        trigger_problems, "      - published\n", "      - created\n", "release trigger", id="draft-event-only"
+    ),
+    pytest.param(
+        unpinned_uses,
+        UPLOADER_LINE,
+        "      - uses: docker://ghcr.io/pypa/gh-action-pypi-publish:v1.14.3 # v1.14.3\n" + UPLOADER_LINE,
+        "gh-action-pypi-publish:v1.14.3",
+        id="image-by-tag",
+    ),
+    pytest.param(
+        unpinned_uses,
+        "      - uses: docker://ghcr.io/pypa/gh-action-pypi-publish@sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc",
+        "      - uses: pypa/gh-action-pypi-publish@release/v1",
+        "pypa/gh-action-pypi-publish@release/v1",
+        id="action-by-branch",
+    ),
+    pytest.param(
+        pin_comment_problems,
+        "@sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc",
+        "@sha256:" + "0" * 64,
+        "not the reviewed commit",
+        id="image-digest-not-reviewed",
+    ),
+    pytest.param(
+        permission_problems,
+        "      contents: read\n      attestations: read\n",
+        "      contents: read\n      attestations: read\n      id-token: write\n",
+        "pypi-verify: id-token",
+        id="oidc-in-pypi-verify",
+    ),
+    pytest.param(
+        pypi_problems,
+        "      contents: read\n      attestations: read\n",
+        "      contents: write\n      attestations: read\n",
+        "pypi-verify: permissions",
+        id="pypi-verify-writes",
+    ),
+    pytest.param(
+        pypi_problems,
+        "      id-token: write\n      contents: read\n",
+        "      id-token: write\n      contents: read\n      packages: write\n",
+        "pypi: permissions",
+        id="pypi-extra-scope",
+    ),
+    pytest.param(pypi_problems, "    environment: pypi\n", "", "environment None", id="no-environment"),
+    pytest.param(
+        pypi_problems,
+        "    timeout-minutes: 10\n    permissions:\n      contents: read\n      attestations: read\n",
+        "    timeout-minutes: 10\n    environment: pypi\n"
+        "    permissions:\n      contents: read\n      attestations: read\n",
+        "approve before the checks",
+        id="approval-before-checks",
+    ),
+    pytest.param(pypi_problems, "  pypi:\n    needs: pypi-verify\n", "  pypi:\n", "does not need", id="no-needs"),
+    pytest.param(
+        pypi_problems,
+        "          skip-existing: false\n",
+        "          skip-existing: true\n",
+        "the upload takes",
+        id="skip-existing",
+    ),
+    pytest.param(
+        pypi_problems,
+        "          user: __token__\n",
+        "          user: __token__\n          password: ${{ secrets.PYPI_API_TOKEN }}\n",
+        "reads a secret",
+        id="stored-token",
+    ),
+    pytest.param(
+        pypi_problems,
+        "          packages-dir: pypi-dist\n",
+        "          packages-dir: .\n",
+        "the upload takes",
+        id="uploads-the-workspace",
+    ),
+    pytest.param(
+        pypi_problems,
+        "            --deny-self-hosted-runners\n",
+        "\n",
+        "no `gh attestation verify",
+        id="attestation-any-runner",
+    ),
+    pytest.param(
+        pypi_problems,
+        '            --source-ref "refs/tags/$RELEASE_TAG" \\\n',
+        "",
+        "no `gh attestation verify",
+        id="attestation-any-ref",
+    ),
+    pytest.param(
+        pypi_problems,
+        '          gh release verify-asset "$RELEASE_TAG" "$assets/$wheel"\n',
+        "",
+        "no `gh release verify-asset",
+        id="no-asset-verification",
+    ),
+    pytest.param(
+        pypi_problems,
+        "          GH_REPO: thomascburns/ssc-guardian\n        run: |\n          set -euo pipefail\n",
+        "          GH_REPO: ${{ github.repository }}\n        run: |\n          set -euo pipefail\n",
+        "GH_REPO",
+        id="gh-repo-from-context",
+    ),
+    pytest.param(
+        pypi_problems,
+        "    steps:\n      # No checkout:",
+        "    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        "        with:\n          persist-credentials: false\n      # No checkout:",
+        "pypi: checks out code",
+        id="checkout-in-pypi",
+    ),
+    pytest.param(
+        pypi_problems,
+        '          echo "$VERIFIED_SHA256  ${files[0]}" | sha256sum -c -\n',
+        "",
+        "does not check pypi-dist",
+        id="no-recheck-before-upload",
+    ),
+    pytest.param(
+        pypi_problems,
+        "  # Builds and PyPI uploads queue",
+        "  # Builds and PyPI uploads queue",
+        None,
+        id="control-unchanged",
+    ),
+    pytest.param(
+        pypi_problems,
+        f"  group: {CONCURRENCY['group']}\n",
+        "  group: release\n",
+        "concurrency",
+        id="one-queue",
+    ),
+]
+
+
+@pytest.mark.parametrize(("check", "old", "new", "expected"), PYPI_PLANTS)
+def test_pypi_job_runs_only_after_publish(
+    release: Workflow,
+    tmp_path: Path,
+    check: Callable[[Workflow], list[str]],
+    old: str,
+    new: str,
+    expected: str | None,
+) -> None:
+    """The real file passes every check; each planted copy fails the named one (the control
+    substitution, which changes nothing, passes). The negative control of the AC: a PyPI job run
+    by the tag push is refused."""
+    assert check(release) == []
+    problems = check(_planted(tmp_path, old, new))
+    if expected is None:
+        assert problems == []
+    else:
+        assert any(expected in p for p in problems), problems
+
+
+def test_pypi_jobs_hold_the_only_upload_and_its_oidc_token(release: Workflow) -> None:
+    jobs = _jobs(release)
+    assert {n for n, j in jobs.items() if (j.get("permissions") or {}).get("id-token") == "write"} == {"attest", PYPI}
+    assert set(_upload_jobs(release)) == {PYPI}
+    assert [n for n, j in jobs.items() if "environment" in j] == [PYPI]
+    # The three release-building jobs keep their conditions (the PyPI trigger changes none of them).
+    assert _condition(jobs["build"]) == BUILD_CONDITION
+    assert _condition(jobs["attest"]) == ATTEST_CONDITION
+    assert _condition(jobs["release"]) == RELEASE_CONDITION
+    assert release.doc["on"]["release"] == RELEASE_TRIGGER
+
+
+# The verify step's own script runs under bash with a stub gh first on PATH. The stub logs each
+# call, answers `release view` with $STUB_STATE, copies $STUB_ASSETS on `release download`, and
+# exits with $STUB_ATTEST, $STUB_RELEASE or $STUB_ASSET for the three verifications.
+STUB_GH = """#!/bin/bash
+echo "$*" >>"$STUB_LOG"
+case "$1 $2" in
+  "release view") echo "$STUB_STATE" ;;
+  "release download")
+    dir=""
+    while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done
+    cp -R "$STUB_ASSETS"/. "$dir"/ ;;
+  "attestation verify") exit "$STUB_ATTEST" ;;
+  "release verify") exit "$STUB_RELEASE" ;;
+  "release verify-asset") exit "$STUB_ASSET" ;;
+  *) echo "unexpected gh $*" >&2; exit 99 ;;
+esac
+"""
+GOOD_TAG = "v1.0.2-reference"
+GOOD_WHEEL = "ssc_guardian-1.0.2-py3-none-any.whl"
+
+
+def _pypi_step(release: Workflow, job: str, name: str) -> str:
+    _index, step = _named_step(_jobs(release)[job], name)
+    assert isinstance(step.get("run"), str), f"{job} has no step {name!r}"
+    return str(step["run"])
+
+
+def _run_verify(
+    script: str, tmp_path: Path, *, tag: str = GOOD_TAG, assets: dict[str, bytes] | None = None, **stub: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the verify step in a fresh folder; return the result and the folder."""
+    work = tmp_path / f"run-{len(list(tmp_path.iterdir()))}"
+    for folder in ("bin", "assets", "temp", "workspace"):
+        (work / folder).mkdir(parents=True)
+    gh = work / "bin" / "gh"
+    gh.write_text(STUB_GH, encoding="utf-8")
+    gh.chmod(0o755)
+    if assets is None:
+        wheel = b"the attested wheel"
+        assets = {
+            GOOD_WHEEL: wheel,
+            f"{GOOD_WHEEL}.sha256": f"{hashlib.sha256(wheel).hexdigest()}  {GOOD_WHEEL}\n".encode(),
+        }
+    for name, data in assets.items():
+        (work / "assets" / name).write_bytes(data)
+    env = {
+        "PATH": f"{work / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "RELEASE_TAG": tag,
+        "RUNNER_TEMP": str(work / "temp"),
+        "GITHUB_OUTPUT": str(work / "output"),
+        "STUB_LOG": str(work / "gh.log"),
+        "STUB_ASSETS": str(work / "assets"),
+        "STUB_STATE": "false false",
+        "STUB_ATTEST": "0",
+        "STUB_RELEASE": "0",
+        "STUB_ASSET": "0",
+        **stub,
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=work / "workspace",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return result, work
+
+
+def _gh_calls(work: Path) -> list[str]:
+    log = work / "gh.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def test_verify_step_passes_the_attested_wheel_on(release: Workflow, tmp_path: Path) -> None:
+    script = _pypi_step(release, PYPI_VERIFY, VERIFY_STEP)
+    result, work = _run_verify(script, tmp_path)
+    assert result.returncode == 0, result.stderr
+    digest = hashlib.sha256(b"the attested wheel").hexdigest()
+    assert (work / "output").read_text(encoding="utf-8") == f"sha256={digest}\n"
+    assert sorted(p.name for p in (work / "workspace" / "pypi-dist").iterdir()) == [GOOD_WHEEL]
+    calls = _gh_calls(work)
+    assert calls[0] == f"release view {GOOD_TAG} --json isDraft,isPrerelease --jq " + '"\\(.isDraft) \\(.isPrerelease)"'
+    assert (
+        f"attestation verify {work}/temp/assets/{GOOD_WHEEL} --repo thomascburns/ssc-guardian"
+        " --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml"
+        f" --source-ref refs/tags/{GOOD_TAG} --deny-self-hosted-runners"
+    ) in calls
+    assert f"release verify {GOOD_TAG}" in calls
+    assert f"release verify-asset {GOOD_TAG} {work}/temp/assets/{GOOD_WHEEL}" in calls
+
+
+def _wheel_and_hash(name: str, data: bytes = b"w", digest: str | None = None) -> dict[str, bytes]:
+    return {name: data, f"{name}.sha256": f"{digest or hashlib.sha256(data).hexdigest()}  {name}\n".encode()}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "calls_gh"),
+    [
+        pytest.param({"STUB_STATE": "true false"}, True, id="draft"),
+        pytest.param({"STUB_STATE": "false true"}, True, id="pre-release"),
+        pytest.param({"tag": "v1.0.2-rc1-reference"}, False, id="rehearsal-tag"),
+        pytest.param({"tag": "--repo=someone/else"}, False, id="tag-like-a-flag"),
+        pytest.param({"tag": "v1.0.2-reference; echo injected"}, False, id="shell-text"),
+        pytest.param({"assets": {}}, True, id="no-wheel"),
+        pytest.param(
+            {"assets": {**_wheel_and_hash(GOOD_WHEEL), **_wheel_and_hash("ssc_guardian-1.0.1-py3-none-any.whl")}},
+            True,
+            id="two-wheels",
+        ),
+        pytest.param({"assets": _wheel_and_hash("ssc_guardian-1.0.1-py3-none-any.whl")}, True, id="version-differs"),
+        pytest.param({"assets": _wheel_and_hash(GOOD_WHEEL, digest="0" * 64)}, True, id="sha256-mismatch"),
+        pytest.param({"assets": {GOOD_WHEEL: b"w"}}, True, id="sha256-missing"),
+        pytest.param({"STUB_ATTEST": "1"}, True, id="attestation-fails"),
+        pytest.param({"STUB_RELEASE": "1"}, True, id="release-verify-fails"),
+        pytest.param({"STUB_ASSET": "1"}, True, id="asset-verify-fails"),
+    ],
+)
+def test_verify_step_refuses_before_any_upload(
+    release: Workflow, tmp_path: Path, kwargs: dict[str, Any], calls_gh: bool
+) -> None:
+    script = _pypi_step(release, PYPI_VERIFY, VERIFY_STEP)
+    result, work = _run_verify(script, tmp_path, **kwargs)
+    assert result.returncode != 0, result.stdout
+    assert not (work / "workspace" / "pypi-dist").exists()
+    assert not (work / "output").exists()
+    assert bool(_gh_calls(work)) is calls_gh, _gh_calls(work)
+    # gh's own failures and a missing SHA-256 file stop the script through -e; the rest say why.
+    if not kwargs.keys() & {"STUB_ATTEST", "STUB_RELEASE", "STUB_ASSET"} and kwargs.get("assets") != {GOOD_WHEEL: b"w"}:
+        assert "Refusing" in result.stderr, result.stderr
+
+
+def test_verify_step_names_a_wheel_of_another_version(release: Workflow, tmp_path: Path) -> None:
+    script = _pypi_step(release, PYPI_VERIFY, VERIFY_STEP)
+    result, _work = _run_verify(script, tmp_path, assets=_wheel_and_hash("ssc_guardian-1.0.1-py3-none-any.whl"))
+    assert result.returncode != 0
+    assert f"expected exactly one wheel, {GOOD_WHEEL}, but found 1" in result.stderr
+
+
+# Negative controls: with one refusal taken out, the case it guards passes, so the test above
+# would catch its removal. The version check has no such control: without it, a wheel of another
+# version still fails, since the SHA-256 step reads the tag's own wheel, which is not there.
+DRAFT_CHECK = (
+    '          if [ "$state" != "false false" ]; then\n'
+    '            echo "Refusing $RELEASE_TAG: the release is a draft or a pre-release'
+    ' (isDraft isPrerelease: $state)." >&2\n'
+    "            exit 1\n"
+    "          fi\n"
+)
+SHA_CHECK = (
+    '          if [[ ! "$attached" =~ ^[0-9a-f]{64}$ ]] || [ "$attached" != "$actual" ]; then\n'
+    '            echo "Refusing $RELEASE_TAG: $wheel\'s SHA-256 $actual differs from the attached $wheel.sha256." >&2\n'
+    "            exit 1\n"
+    "          fi\n"
+)
+ATTEST_CALL = (
+    '          gh attestation verify "$assets/$wheel" --repo thomascburns/ssc-guardian \\\n'
+    "            --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \\\n"
+    '            --source-ref "refs/tags/$RELEASE_TAG" \\\n'
+    "            --deny-self-hosted-runners\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "kwargs"),
+    [
+        pytest.param(DRAFT_CHECK, "", {"STUB_STATE": "true false"}, id="without-draft-check"),
+        pytest.param(
+            SHA_CHECK, "", {"assets": _wheel_and_hash(GOOD_WHEEL, digest="0" * 64)}, id="without-sha256-check"
+        ),
+        pytest.param(ATTEST_CALL, "", {"STUB_ATTEST": "1"}, id="without-attestation-check"),
+    ],
+)
+def test_planted_verify_step_without_a_refusal_lets_its_case_through(
+    tmp_path: Path, old: str, new: str, kwargs: dict[str, Any]
+) -> None:
+    planted = _planted(tmp_path, old, new)
+    result, _work = _run_verify(_pypi_step(planted, PYPI_VERIFY, VERIFY_STEP), tmp_path, **kwargs)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "sha256", "passes"),
+    [
+        pytest.param({GOOD_WHEEL: b"w"}, hashlib.sha256(b"w").hexdigest(), True, id="verified-wheel"),
+        pytest.param({GOOD_WHEEL: b"changed"}, hashlib.sha256(b"w").hexdigest(), False, id="changed-in-transit"),
+        pytest.param({GOOD_WHEEL: b"w"}, "", False, id="no-verified-sha256"),
+        pytest.param(
+            {GOOD_WHEEL: b"w", "extra.tar.gz": b"x"}, hashlib.sha256(b"w").hexdigest(), False, id="extra-file"
+        ),
+        pytest.param({GOOD_WHEEL: b"w", ".hidden": b"x"}, hashlib.sha256(b"w").hexdigest(), False, id="hidden-file"),
+        pytest.param({}, hashlib.sha256(b"w").hexdigest(), False, id="empty"),
+        pytest.param({"other-1.0-py3-none-any.whl": b"w"}, hashlib.sha256(b"w").hexdigest(), False, id="other-wheel"),
+    ],
+)
+def test_upload_job_rechecks_the_verified_wheel(
+    release: Workflow, tmp_path: Path, files: dict[str, bytes], sha256: str, passes: bool
+) -> None:
+    dist = tmp_path / "pypi-dist"
+    dist.mkdir()
+    for name, data in files.items():
+        (dist / name).write_bytes(data)
+    result = _run_step(_pypi_step(release, PYPI, PYPI_CHECK_STEP), tmp_path, dist, {"VERIFIED_SHA256": sha256})
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+
+
+def test_pypi_checks_are_idempotent(release: Workflow, tmp_path: Path) -> None:
+    script = _pypi_step(release, PYPI_VERIFY, VERIFY_STEP)
+    first, _ = _run_verify(script, tmp_path)
+    again, _ = _run_verify(script, tmp_path)
+    assert first.returncode == again.returncode == 0
+    assert (
+        pypi_problems(release) == pypi_problems(read_workflow(RELEASE.read_text(encoding="utf-8"), str(RELEASE))) == []
+    )

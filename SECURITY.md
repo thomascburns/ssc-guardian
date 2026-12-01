@@ -29,6 +29,22 @@ gh release verify-asset v1.0.2-reference ssc_guardian-1.0.2-py3-none-any.whl -R 
 
 Then install that exact file: `uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl`.
 
+### A copy from PyPI
+
+From 1.0.2, the release workflow uploads each published release's wheel to PyPI through Trusted
+Publishing, with no stored PyPI token. Before the upload it refuses a draft or pre-release, a
+release without exactly one wheel, a SHA-256 that differs from the attached one, a wheel whose
+version differs from the tag, and a wheel that fails `gh attestation verify` with the flags
+above, `gh release verify` or `gh release verify-asset`. The file on PyPI is the release's wheel,
+byte for byte, so the commands above verify a copy downloaded from PyPI too, and its SHA-256 on
+PyPI equals the release's `.sha256` file.
+
+PyPI also shows a provenance attestation for each upload, made by the release workflow. A
+release uploaded by a manual run of the workflow, as 1.0.2 is, gets an attestation that names
+the `main` branch, not the release tag; the `gh attestation verify` command above still names
+the tag. The upload runs pypa's uploader (`gh-action-pypi-publish`) as its Docker image, pinned
+by digest. Guardian does not check an image's contents.
+
 A commit gate or CI job that runs Guardian should pin the wheel's SHA-256 and check it on every
 run, so a changed file stops the gate before anything runs:
 [docs/gate-snippet.md](docs/gate-snippet.md).
