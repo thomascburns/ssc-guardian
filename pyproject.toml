@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssc-guardian"
-version = "1.0.2"
+version = "1.0.3"
 description = "Software Supply Chain Guardian: checks Python environments and GitHub Actions against supply-chain rules."
 readme = "README.md"
 license = "Apache-2.0"

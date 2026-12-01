@@ -21,8 +21,8 @@ verify the wheel with `gh attestation verify` as [SECURITY.md](../SECURITY.md) s
 the wheel against the file:
 
 ```sh
-gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*'
-shasum -a 256 -c ssc_guardian-1.0.2-py3-none-any.whl.sha256
+gh release download v1.0.3-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*'
+shasum -a 256 -c ssc_guardian-1.0.3-py3-none-any.whl.sha256
 ```
 
 `shasum` prints `OK` when the wheel matches. The `.sha256` file comes from the same release as the
@@ -35,8 +35,8 @@ workflow. Put the hash, the first word of the `.sha256` file and the one in the 
 # ssc-guardian commit gate: pinned version, wheel SHA-256 checked on every run.
 set -eu
 
-GUARDIAN_TAG="v1.0.2-reference"
-GUARDIAN_WHEEL="ssc_guardian-1.0.2-py3-none-any.whl"
+GUARDIAN_TAG="v1.0.3-reference"
+GUARDIAN_WHEEL="ssc_guardian-1.0.3-py3-none-any.whl"
 GUARDIAN_SHA256="<the wheel's SHA-256>"
 
 CACHE="$HOME/.cache/ssc-guardian-gate/$GUARDIAN_TAG"
@@ -88,8 +88,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     env:
-      GUARDIAN_TAG: v1.0.2-reference
-      GUARDIAN_WHEEL: ssc_guardian-1.0.2-py3-none-any.whl
+      GUARDIAN_TAG: v1.0.3-reference
+      GUARDIAN_WHEEL: ssc_guardian-1.0.3-py3-none-any.whl
       GUARDIAN_SHA256: "<the wheel's SHA-256>"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

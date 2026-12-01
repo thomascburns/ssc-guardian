@@ -85,12 +85,12 @@ What each deny rule stops:
 | `Bash(ssc-guardian override add)` | `ssc-guardian override add` |
 | `Bash(ssc-guardian override add *)` | `ssc-guardian override add --yes` |
 | `Bash(ssc-guardian acknowledge *)` | `ssc-guardian acknowledge example/action` |
-| `Bash(uvx --from * ssc-guardian override add)` | `uvx --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian override add` |
-| `Bash(uvx --from * ssc-guardian override add *)` | `uvx --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian override add --yes` |
-| `Bash(uvx --from * ssc-guardian acknowledge *)` | `uvx --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian acknowledge example/action` |
-| `Bash(uv tool run --from * ssc-guardian override add)` | `uv tool run --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian override add` |
-| `Bash(uv tool run --from * ssc-guardian override add *)` | `uv tool run --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian override add --yes` |
-| `Bash(uv tool run --from * ssc-guardian acknowledge *)` | `uv tool run --from ./ssc_guardian-1.0.2-py3-none-any.whl ssc-guardian acknowledge example/action` |
+| `Bash(uvx --from * ssc-guardian override add)` | `uvx --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian override add` |
+| `Bash(uvx --from * ssc-guardian override add *)` | `uvx --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian override add --yes` |
+| `Bash(uvx --from * ssc-guardian acknowledge *)` | `uvx --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian acknowledge example/action` |
+| `Bash(uv tool run --from * ssc-guardian override add)` | `uv tool run --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian override add` |
+| `Bash(uv tool run --from * ssc-guardian override add *)` | `uv tool run --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian override add --yes` |
+| `Bash(uv tool run --from * ssc-guardian acknowledge *)` | `uv tool run --from ./ssc_guardian-1.0.3-py3-none-any.whl ssc-guardian acknowledge example/action` |
 | `Bash(* -m ssc_guardian override add)` | `python3 -m ssc_guardian override add` |
 | `Bash(* -m ssc_guardian override add *)` | `python3 -m ssc_guardian override add --yes` |
 | `Bash(* -m ssc_guardian acknowledge *)` | `python -m ssc_guardian acknowledge example/action` |

@@ -38,7 +38,7 @@ vulnerabilities, pins GitHub Actions to verified commits, and explains every dec
 every package is no safer: old versions carry known flaws of their own, so Guardian also checks
 each version against known vulnerabilities.
 
-**This is a reference implementation (release `v1.0.2-reference`), suitable for development
+**This is a reference implementation (release `v1.0.3-reference`), suitable for development
 work, not production.** There is no support or stability promise. Read the
 [known limits](#known-limits) before relying on it.
 
@@ -96,11 +96,11 @@ Guardian uses only Python's standard library: it has no outside dependencies.
 Download the wheel, verify it, then install that exact file:
 
 ```sh
-gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
-gh attestation verify ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian \
+gh release download v1.0.3-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
+gh attestation verify ssc_guardian-1.0.3-py3-none-any.whl -R thomascburns/ssc-guardian \
   --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.2-reference
-uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl
+  --source-ref refs/tags/v1.0.3-reference
+uv tool install ./ssc_guardian-1.0.3-py3-none-any.whl
 ```
 
 If your shell can't find `ssc-guardian`, run `uv tool update-shell` (it puts uv's tool folder,
@@ -124,7 +124,7 @@ above checks a copy downloaded from PyPI as well. PyPI's page also shows the upl
 provenance.
 
 ```sh
-uv tool install ssc-guardian==1.0.2
+uv tool install ssc-guardian==1.0.3
 ```
 
 For 21 days after each upload, a uv or pip cooldown, the one `protect` writes included, keeps the
@@ -419,6 +419,7 @@ default branch's copy. A `[[start_date]]` entry can only make a commit's wait lo
 
 ### Scope and platform
 
+- Python packages and GitHub Actions only; Homebrew, npm and Cargo come in a later release.
 - Reference implementation, suitable for development work, not production; no support or
   stability promise.
 - macOS only, except that `check --repo` is supported on Linux too: the CI example in
@@ -437,11 +438,10 @@ default branch's copy. A `[[start_date]]` entry can only make a commit's wait lo
 - Guardian does not read a publisher's own CI workflows, where the March 2025 hop ran; it
   catches that case on the consumer's side.
 
-### Not yet (planned)
+### Coming in v1.1
 
-- Python and GitHub Actions only (Homebrew, npm, Cargo later).
 - The repository settings report, guided setup (`init`), pre-commit hooks and dependency-file
-  checks come in v1.1.
+  checks.
 
 ### What Guardian cannot enforce
 

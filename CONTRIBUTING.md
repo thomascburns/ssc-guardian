@@ -1,6 +1,6 @@
 # Contributing
 
-Software Supply Chain Guardian (`ssc-guardian`) `v1.0.2-reference` is a reference implementation,
+Software Supply Chain Guardian (`ssc-guardian`) `v1.0.3-reference` is a reference implementation,
 suitable for development work, not production. It has no support or stability promise.
 
 ## Pull requests

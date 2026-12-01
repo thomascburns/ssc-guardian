@@ -59,7 +59,7 @@ AUTHORITY_DOC = REPO / "docs" / "authority-patterns.md"
 SUBFOLDER_SETTINGS = (".claude/settings.local.json", "~/.claude/settings.json")
 
 _SHA_LINE = re.compile(r"^GUARDIAN_SHA256=.*$", re.M)
-_WHEEL = "ssc_guardian-1.0.2-py3-none-any.whl"
+_WHEEL = "ssc_guardian-1.0.3-py3-none-any.whl"
 
 # The one deny set for Guardian's exception commands, in `*` syntax, that both Claude Code pages
 # give (#232): each command started as the installed command, through `uvx --from`, through
@@ -210,7 +210,7 @@ class _Gate:
 
     @property
     def cached(self) -> Path:
-        return self.home / ".cache" / "ssc-guardian-gate" / "v1.0.2-reference" / _WHEEL
+        return self.home / ".cache" / "ssc-guardian-gate" / "v1.0.3-reference" / _WHEEL
 
     def run(self, sha: str) -> subprocess.CompletedProcess[str]:
         script = self.root / "pre-commit"
@@ -240,7 +240,7 @@ def test_gate_snippet_stops_on_hash_mismatch(tmp_path: Path) -> None:
     assert stopped.returncode == 2, stopped.stderr
     assert "nothing was run" in stopped.stderr
     assert stopped.stdout == ""
-    assert gate.calls() == [f"gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p {_WHEEL}"]
+    assert gate.calls() == [f"gh release download v1.0.3-reference -R thomascburns/ssc-guardian -p {_WHEEL}"]
 
     # Control: with the right hash the same gate runs Guardian, so the check above is what stopped it.
     passed = gate.run(right)
@@ -680,7 +680,7 @@ def test_ci_example_checks_the_wheel_hash_before_install() -> None:
     assert wheel_hash_problems(_planted_ci((install, f"{install}        continue-on-error: true\n"))) == [
         "check: step 4: continue-on-error may let a failed check pass"
     ]
-    job_env = "    env:\n      GUARDIAN_TAG: v1.0.2-reference\n"
+    job_env = "    env:\n      GUARDIAN_TAG: v1.0.3-reference\n"
     assert wheel_hash_problems(_planted_ci((job_env, job_env + "      BASH_ENV: ./no-errexit.sh\n"))) == [
         "check: job env BASH_ENV is not a GUARDIAN_ setting"
     ]

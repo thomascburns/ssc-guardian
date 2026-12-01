@@ -1,6 +1,6 @@
 # Security
 
-Software Supply Chain Guardian (`ssc-guardian`) `v1.0.2-reference` is a reference implementation,
+Software Supply Chain Guardian (`ssc-guardian`) `v1.0.3-reference` is a reference implementation,
 suitable for development work, not production. It has no support or stability promise.
 
 ## Verify a release before you install it
@@ -11,12 +11,12 @@ Releases are immutable once published: the tag cannot be moved, and files are at
 while a release is still a draft.
 
 ```sh
-gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
-gh attestation verify ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian \
+gh release download v1.0.3-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'
+gh attestation verify ssc_guardian-1.0.3-py3-none-any.whl -R thomascburns/ssc-guardian \
   --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.2-reference
-gh release verify v1.0.2-reference -R thomascburns/ssc-guardian
-gh release verify-asset v1.0.2-reference ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian
+  --source-ref refs/tags/v1.0.3-reference
+gh release verify v1.0.3-reference -R thomascburns/ssc-guardian
+gh release verify-asset v1.0.3-reference ssc_guardian-1.0.3-py3-none-any.whl -R thomascburns/ssc-guardian
 ```
 
 - `gh attestation verify` checks the wheel you downloaded against the artifact attestation made
@@ -27,7 +27,7 @@ gh release verify-asset v1.0.2-reference ssc_guardian-1.0.2-py3-none-any.whl -R 
 - `gh release verify` and `gh release verify-asset` work only once the release is published, not
   on a draft.
 
-Then install that exact file: `uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl`.
+Then install that exact file: `uv tool install ./ssc_guardian-1.0.3-py3-none-any.whl`.
 
 ### A copy from PyPI
 

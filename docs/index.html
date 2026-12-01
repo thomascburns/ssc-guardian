@@ -263,7 +263,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 22px; display: grid; ga
 
   <div class="mast">
     <span class="name">Software Supply Chain Guardian <span class="mono">ssc-guardian</span></span>
-    <span class="tag">v1.0.2-reference · <a href="https://github.com/thomascburns/ssc-guardian/tree/v1.0.2-reference">source on GitHub</a></span>
+    <span class="tag">v1.0.3-reference · <a href="https://github.com/thomascburns/ssc-guardian/tree/v1.0.3-reference">source on GitHub</a></span>
   </div>
 
   <div class="notice" role="note">
@@ -408,7 +408,7 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
         </tbody>
       </table>
     </div>
-    <p class="col aside"><code>install</code> takes only <code>NAME</code> or <code>NAME==VERSION</code>. It refuses web addresses, local paths, editable installs, and requirement-file options before pip resolves anything. Guardian 1.0.2 does not yet check requirements and lock files (<code>pyproject.toml</code>, <code>requirements*.txt</code>, <code>uv.lock</code>); a later release adds them. <code>check --envs</code> checks what a venv actually holds, however it got there.</p>
+    <p class="col aside"><code>install</code> takes only <code>NAME</code> or <code>NAME==VERSION</code>. It refuses web addresses, local paths, editable installs, and requirement-file options before pip resolves anything. Guardian 1.0.3 does not yet check requirements and lock files (<code>pyproject.toml</code>, <code>requirements*.txt</code>, <code>uv.lock</code>); a later release adds them. <code>check --envs</code> checks what a venv actually holds, however it got there.</p>
   </section>
 
   <section id="check">
@@ -748,18 +748,18 @@ ssc-guardian 1.0.0, <span class="x">exit 1</span>: at least one violation.</pre>
     <ol class="steps">
       <li>
         <h3>Download the release.</h3>
-        <div class="term cmd"><pre>gh release download v1.0.2-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'</pre></div>
+        <div class="term cmd"><pre>gh release download v1.0.3-reference -R thomascburns/ssc-guardian -p 'ssc_guardian-*.whl'</pre></div>
       </li>
       <li>
         <h3>Verify it before anything runs.</h3>
         <p>Stop here if this step fails.</p>
-        <div class="term cmd"><pre>gh attestation verify ssc_guardian-1.0.2-py3-none-any.whl -R thomascburns/ssc-guardian \
+        <div class="term cmd"><pre>gh attestation verify ssc_guardian-1.0.3-py3-none-any.whl -R thomascburns/ssc-guardian \
   --signer-workflow thomascburns/ssc-guardian/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.2-reference</pre></div>
+  --source-ref refs/tags/v1.0.3-reference</pre></div>
       </li>
       <li>
         <h3>Install it in its own environment.</h3>
-        <div class="term cmd"><pre>uv tool install ./ssc_guardian-1.0.2-py3-none-any.whl</pre></div>
+        <div class="term cmd"><pre>uv tool install ./ssc_guardian-1.0.3-py3-none-any.whl</pre></div>
       </li>
       <li>
         <h3>Check a project.</h3>

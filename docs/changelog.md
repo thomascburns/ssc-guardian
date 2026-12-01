@@ -3,6 +3,28 @@
 What changed in each release of Software Supply Chain Guardian (`ssc-guardian`), for the people
 who use it. The newest release comes first.
 
+## 1.0.3 (2026-12-01)
+
+1.0.3 changes only documentation. Its Guardian is 1.0.2's: the package files are the same, and
+only the version differs. It brings the documents that changed since 1.0.2 into a release and
+onto PyPI's project page, which shows the README of the newest upload.
+
+### Documentation
+
+- The README's Known limits no longer lists the ecosystems Guardian supports today as planned
+  work. "Python packages and GitHub Actions only; Homebrew, npm and Cargo come in a later
+  release." now opens Scope and platform, and the planned group is headed "Coming in v1.1".
+- The README gains "From PyPI" and SECURITY.md gains "A copy from PyPI". From 1.0.2, the release
+  workflow uploads each published release's wheel to PyPI, byte for byte, through Trusted
+  Publishing; its SHA-256 on PyPI equals the release's `.sha256` file, and the same
+  `gh attestation verify` command checks a copy downloaded from PyPI. The repository has carried
+  these sections since 2026-12-01, between releases; 1.0.3 is the first release to include them.
+- The README's Edge cases say that `check --envs` dates Guardian's own install, from the release
+  wheel or from PyPI, by PyPI's upload of that version. For 21 days after each upload, a path
+  that covers uv's tool folder reports the install as a `cooldown` violation; after that it
+  passes. A version PyPI does not hold, such as 1.0.1 and earlier, still gives an `unknown-age`
+  skip.
+
 ## 1.0.2 (2026-11-29)
 
 ### Fixed

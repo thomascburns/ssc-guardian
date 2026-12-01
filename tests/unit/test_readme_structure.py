@@ -43,7 +43,8 @@ SHELL_ENDS = frozenset({";", "&&", "||", "|", "&", "done"})
 # The two output lines whose second word is not a verb: the summary's "check:" and the footer's
 # "1.0.0,".
 OUTPUT_WORD = re.compile(r"^(?:(?:check|protect|install|pin|acknowledge|override):|\d+\.\d+\.\d+(?:\.\w+)?,)$")
-KNOWN_LIMITS_GROUPS = ("Scope and platform", "Not yet (planned)", "What Guardian cannot enforce", "Edge cases")
+KNOWN_LIMITS_GROUPS = ("Scope and platform", "Coming in v1.1", "What Guardian cannot enforce", "Edge cases")
+ECOSYSTEM_LIMIT = "Python packages and GitHub Actions only"
 PERSONAL: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/Users/[^/\s`\"]+"), "a macOS home folder"),
     (re.compile(r"/home/[^/\s`\"]+"), "a Linux home folder"),
@@ -177,7 +178,9 @@ def personal_path_problems(text: str) -> list[str]:
 
 
 def known_limits_problems(text: str) -> list[str]:
-    """Known limits holds exactly the four groups, in order, and every bullet sits under one."""
+    """Known limits holds exactly the four groups, in order, and every bullet sits under one.
+    The ecosystems Guardian supports today are a scope limit, so their bullet sits under Scope and
+    platform, and the planned group never names them (owner, 2026-12-01)."""
     section = _section(text, "Known limits")
     groups = re.findall(r"^### (.+?)\s*$", section, re.M)
     problems: list[str] = []
@@ -185,15 +188,32 @@ def known_limits_problems(text: str) -> list[str]:
         problems.append(f"the groups are {groups}, not {list(KNOWN_LIMITS_GROUPS)}")
     current = ""
     counts = dict.fromkeys(groups, 0)
+    ecosystem_groups: list[str] = []
+    planned: list[str] = []
     for line in section.splitlines():
         if line.startswith("### "):
             current = line[4:].strip()
-        elif line.startswith("- "):
+            continue
+        if current == KNOWN_LIMITS_GROUPS[1]:
+            planned.append(line)
+        if line.startswith("- "):
             if not current:
                 problems.append(f"a bullet sits directly under Known limits: {line[:80]}")
             else:
                 counts[current] += 1
+            if line.startswith(f"- {ECOSYSTEM_LIMIT}"):
+                ecosystem_groups.append(current)
     problems += [f"the group {name!r} is empty" for name, count in counts.items() if not count]
+    if ecosystem_groups != [KNOWN_LIMITS_GROUPS[0]]:
+        problems.append(
+            f"the {ECOSYSTEM_LIMIT!r} bullet sits under {ecosystem_groups}, not [{KNOWN_LIMITS_GROUPS[0]!r}]"
+        )
+    planned_text = " ".join(" ".join(planned).split())
+    problems += [
+        f"the group {KNOWN_LIMITS_GROUPS[1]!r} names {word}"
+        for word in ("Python", "GitHub Actions")
+        if word in planned_text
+    ]
     return problems
 
 
@@ -288,6 +308,27 @@ def test_readme_known_limits_has_four_groups() -> None:
     dropped = readme.replace("### Edge cases\n", "", 1)
     assert dropped != readme
     assert known_limits_problems(dropped)[0].startswith("the groups are ")
+    # Negative: no group is headed "Not yet", and the old heading is refused.
+    section = _section(readme, "Known limits")
+    assert "### Not yet" not in section
+    old_heading = readme.replace("### Coming in v1.1\n", "### Not yet (planned)\n", 1)
+    assert old_heading != readme
+    assert known_limits_problems(old_heading)[0].startswith("the groups are ")
+    # The ecosystem bullet moved back under the planned group is caught, by both checks.
+    bullet = f"- {ECOSYSTEM_LIMIT}; Homebrew, npm and Cargo come in a later release.\n"
+    assert readme.count(bullet) == 1
+    moved = readme.replace(bullet, "", 1).replace("### Coming in v1.1\n\n", f"### Coming in v1.1\n\n{bullet}", 1)
+    assert moved != readme
+    assert known_limits_problems(moved) == [
+        f"the {ECOSYSTEM_LIMIT!r} bullet sits under ['Coming in v1.1'], not ['Scope and platform']",
+        "the group 'Coming in v1.1' names Python",
+        "the group 'Coming in v1.1' names GitHub Actions",
+    ]
+    # A deleted ecosystem bullet is caught too, never a silent pass.
+    removed = readme.replace(bullet, "", 1)
+    assert known_limits_problems(removed) == [
+        f"the {ECOSYSTEM_LIMIT!r} bullet sits under [], not ['Scope and platform']",
+    ]
 
 
 def test_readme_names_the_own_repository_exemption() -> None:
