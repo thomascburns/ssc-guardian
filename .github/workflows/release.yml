@@ -321,12 +321,16 @@ jobs:
       # 2026-11-30): the action itself reaches its image through a local reference that
       # Guardian's check refuses, and by a tag that can move. Guardian does not check the image's
       # contents (README, known limits). Every input is given, since the action's defaults do not
-      # apply here. Trusted Publishing: user __token__ with no password makes the uploader trade
-      # the job's OIDC token for a short-lived PyPI token; no stored token. skip-existing stays
-      # false, so a second upload of the same version fails. PEP 740 attestations are made.
+      # apply here: a docker:// step passes only the inputs it is given, and the image's script
+      # runs under set -u, so password must be given as the empty string the action itself
+      # passes (#299, run 46559211311). Trusted Publishing: user __token__ with an empty password
+      # makes the uploader trade the job's OIDC token for a short-lived PyPI token; no stored
+      # token. skip-existing stays false, so a second upload of the same version fails. PEP 740
+      # attestations are made.
       - uses: docker://ghcr.io/pypa/gh-action-pypi-publish@sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc # v1.14.3
         with:
           user: __token__
+          password: ""
           repository-url: https://upload.pypi.org/legacy/
           packages-dir: pypi-dist
           verify-metadata: true

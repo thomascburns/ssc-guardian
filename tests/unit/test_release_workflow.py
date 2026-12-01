@@ -37,7 +37,8 @@ and no link to the development repository. The PyPI upload (#299) runs only in t
 repository, on a published release or a manual run: ``pypi-verify``, with no environment and no
 OIDC token, checks the tag, verifies the attestation, the release and its wheel, and passes the
 wheel on; ``pypi`` alone holds the ``pypi`` environment and the OIDC token, checks the wheel
-against the verified SHA-256 and uploads it with the pinned uploader image. No network;
+against the verified SHA-256 and uploads it with the pinned uploader image, ``password`` given as
+the empty string that selects Trusted Publishing. No network;
 nothing is written outside ``tmp_path``.
 """
 
@@ -133,6 +134,7 @@ PYPI_PERMISSIONS = {
 UPLOADER = "docker://ghcr.io/pypa/gh-action-pypi-publish"
 UPLOADER_WITH = {
     "user": "__token__",
+    "password": "",
     "repository-url": "https://upload.pypi.org/legacy/",
     "packages-dir": "pypi-dist",
     "verify-metadata": "true",
@@ -619,8 +621,9 @@ def pypi_problems(wf: Workflow) -> list[str]:
     """The PyPI upload (#299). pypi-verify (no environment, no OIDC token) checks the tag before
     any gh call, verifies the attestation with SECURITY.md's flags and the release and its asset,
     and passes the wheel on; pypi needs it, runs in the pypi environment, checks the wheel against
-    the verified SHA-256 and uploads only pypi-dist with the reviewed inputs. No checkout, no
-    secret; builds and uploads queue apart."""
+    the verified SHA-256 and uploads only pypi-dist with the reviewed inputs, password the empty
+    string that selects Trusted Publishing (the image's script reads it under set -u). No
+    checkout, no secret; builds and uploads queue apart."""
     problems: list[str] = []
     jobs = _jobs(wf)
     if wf.doc.get("concurrency") != CONCURRENCY:
@@ -684,6 +687,8 @@ def pypi_problems(wf: Workflow) -> list[str]:
         problems.append(f"{PYPI}: not download, then {PYPI_CHECK_STEP!r}, then upload")
     if check_step.get("working-directory") != "pypi-dist" or "sha256sum -c -" not in str(check_step.get("run", "")):
         problems.append(f"{PYPI}: {PYPI_CHECK_STEP!r} does not check pypi-dist")
+    if uploader is not None and steps[uploader].get("with", {}).get("password") != "":
+        problems.append(f"{PYPI}: password is not given as the empty string, so Trusted Publishing is not selected")
     if uploader is not None and steps[uploader].get("with") != UPLOADER_WITH:
         problems.append(f"{PYPI}: the upload takes {steps[uploader].get('with')!r}, not {UPLOADER_WITH!r}")
     return problems
@@ -1528,10 +1533,24 @@ PYPI_PLANTS = [
     ),
     pytest.param(
         pypi_problems,
-        "          user: __token__\n",
-        "          user: __token__\n          password: ${{ secrets.PYPI_API_TOKEN }}\n",
+        '          password: ""\n',
+        "          password: ${{ secrets.PYPI_API_TOKEN }}\n",
         "reads a secret",
         id="stored-token",
+    ),
+    pytest.param(
+        pypi_problems,
+        '          password: ""\n',
+        "",
+        "password is not given as the empty string",
+        id="password-missing",
+    ),
+    pytest.param(
+        pypi_problems,
+        '          password: ""\n',
+        "          password: pypi-token-literal\n",
+        "password is not given as the empty string",
+        id="password-literal",
     ),
     pytest.param(
         pypi_problems,
